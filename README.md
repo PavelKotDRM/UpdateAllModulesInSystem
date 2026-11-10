@@ -113,7 +113,7 @@ Available flags:
 - `--language <en|ru>` - choose the CLI language or override the saved GUI language for this launch.
 - `-v, --verbose` - show detailed output.
 - `--skip-system` - skip system package managers.
-- `--skip-pip` - skip `pip`.
+- `--skip-pip` - skip Python package tools (`pip` and `uv`).
 - `--skip-tools` - skip development tools.
 - `--only-tools` - include only development tools.
 - `--only <NAME>` - limit the list to specific modules.
@@ -239,11 +239,14 @@ The compiled binary archives for the supported platforms will then appear in Git
 - CLI: `clap`.
 - GUI: `egui`, `eframe`.
 - CLI table: `comfy-table`.
-- Errors: `anyhow`, `thiserror`.
+- Errors: `anyhow` for application-level errors and a locally implemented typed `UpdaterError` for updater failures; `thiserror` is not a direct dependency.
 - JSON: `serde`, `serde_json`.
 - HTTP and TLS: `reqwest` with `rustls`.
+- Configuration paths: `dirs`.
+- Version parsing: `semver`.
 - Windows encodings: `encoding_rs`.
-- Administrator privilege check: `is_elevated`.
+- Windows APIs: `windows-sys`; administrator privilege check: `is_elevated`.
+- Build metadata and Windows resources: `vergen-gitcl`, `winresource`.
 
 ## Implementation Details
 
@@ -254,6 +257,7 @@ The compiled binary archives for the supported platforms will then appear in Git
 - `winget` and `choco` use specialized output parsing when checking for updates; entries without an actual version increase are discarded. For `winget`, the application also checks whether the available version is already installed under a different package identifier. A successful command is considered sufficient confirmation because some installers, including Unity, retain the old version entry during an immediate follow-up check.
 - Homebrew uses the machine-readable `brew outdated --json=v2` output with typed parsing of formulae and casks.
 - `pip` is invoked through `python -m pip` to reduce dependency on executable paths.
+- If `pip` fails, the `uv pip` fallback explicitly targets the same Python interpreter, including installations without a virtual environment. On all operating systems, the fallback uses `--no-break-system-packages` to preserve PEP 668 protection, including for uv-managed Python. Protected installations are left unchanged and the command error is reported; use a virtual environment for package updates instead.
 - For `npm` and `pnpm`, the versions of the CLI tools and globally installed packages are compared separately. `npm` is updated by globally installing the latest version, while `pnpm` uses `pnpm self-update <version>`.
 - A missing global `npm` directory is treated as an empty global installation rather than a check failure. The npm 12 response containing a version in a single-element JSON array is also supported.
 - The latest Node.js version is queried from the official `https://nodejs.org/dist/index.json`.
@@ -272,7 +276,7 @@ The project builds and runs. The basic CLI and GUI scenarios work, and updates a
 
 Current limitations:
 
-- For some Linux package managers (`dnf`, `yum`, `zypper`, `pacman`, `apk`, `xbps`, `emerge`, `snap`), update checks rely on heuristic parsing of text output because a single stable machine-readable format is not available across all supported versions.
+- Update checks for `pacman`, `apk`, `xbps`, and `emerge` rely on heuristic text parsing because a stable machine-readable format is not available across all supported versions. `dnf`, `yum`, `zypper`, and `snap` use dedicated text parsers.
 - For `msys2`, checks require its own `bash.exe`, discovered through `MSYS2_ROOT`, common installation directories (`C:\msys64`, `C:\tools\msys64`), or beside `pacman` in `PATH`. Updates retain a direct `pacman` fallback from `PATH`.
 - Checking published extension versions depends on the availability of Visual Studio Marketplace or Open VSX; extensions from private and alternative registries are not matched automatically.
 - If the Node.js installation method cannot be detected, the automatic update is canceled with a recommendation to use the original package manager or the official installer. Updating a system-wide MSI installation on Windows may require administrator privileges.

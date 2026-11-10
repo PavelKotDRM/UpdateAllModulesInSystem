@@ -72,9 +72,9 @@ pub struct Cli {
     #[arg(long = "skip-system", help_heading = "MODULE FILTERS")]
     pub skip_system: bool,
 
-    /// Skip Python packages.
+    /// Skip Python package tools (`pip` and `uv`).
     #[arg(long = "skip-pip", help_heading = "MODULE FILTERS")]
-    pub skip_pip: bool,
+    pub skip_python: bool,
 
     /// Skip development tools.
     #[arg(long = "skip-tools", help_heading = "MODULE FILTERS")]
@@ -109,7 +109,7 @@ mod tests {
         ]);
         assert!(cli.check);
         assert!(cli.skip_system);
-        assert!(cli.skip_pip);
+        assert!(cli.skip_python);
         assert!(!cli.skip_tools);
     }
 
@@ -176,5 +176,15 @@ mod tests {
         assert!(help.contains("MODULE NAMES:"));
         assert!(help.contains("vscode-extensions"));
         assert!(help.contains("Starts the GUI without arguments"));
+
+        let listed_names = help
+            .split(|character: char| !character.is_ascii_alphanumeric() && character != '-')
+            .collect::<std::collections::BTreeSet<_>>();
+        for name in crate::updaters::updater_names() {
+            assert!(
+                listed_names.contains(name),
+                "CLI help is missing registered updater {name}"
+            );
+        }
     }
 }

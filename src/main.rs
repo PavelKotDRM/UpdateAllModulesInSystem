@@ -95,7 +95,7 @@ fn validate_only_modules(only: &[String]) -> Result<()> {
 fn build_selection_filter(cli: &Cli) -> app::SelectionFilter {
     app::SelectionFilter {
         skip_system: cli.skip_system,
-        skip_pip: cli.skip_pip,
+        skip_python: cli.skip_python,
         skip_tools: cli.skip_tools,
         only_tools: cli.only_tools,
         only: cli.only.clone().into_iter().collect::<BTreeSet<_>>(),

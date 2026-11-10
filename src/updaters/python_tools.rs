@@ -141,13 +141,7 @@ pub(super) fn apply_pip_updates(
                 pip_update_failed_fallback,
                 error = error
             ));
-            // uv pip не понимает флаг pip `--no-input`
-            let uv_args: Vec<String> = args
-                .iter()
-                .filter(|arg| arg.as_str() != "--no-input")
-                .cloned()
-                .collect();
-            run_uv_pip_stream(&uv_args, log_sender)
+            run_uv_pip_stream(&args, log_sender)
         }
         Err(error) => Err(error),
     }
@@ -185,8 +179,7 @@ pub(super) fn run_uv_self_stream(
 }
 
 pub(super) fn run_uv_pip_capture(args: &[String]) -> Result<CommandOutput, UpdaterError> {
-    let mut command_args = vec!["pip".to_owned()];
-    command_args.extend(args.iter().cloned());
+    let command_args = uv_pip_args(args)?;
     capture_command("uv", &command_args)
 }
 
@@ -194,9 +187,50 @@ pub(super) fn run_uv_pip_stream(
     args: &[String],
     log_sender: &Sender<String>,
 ) -> Result<(), UpdaterError> {
-    let mut command_args = vec!["pip".to_owned()];
-    command_args.extend(args.iter().cloned());
+    let command_args = uv_pip_args(args)?;
     stream_checked("uv", &command_args, log_sender)
+}
+
+#[derive(Deserialize)]
+struct PythonEnvironment {
+    executable: String,
+}
+
+const PYTHON_ENVIRONMENT_SCRIPT: &str = r#"
+import json, sys
+print(json.dumps({"executable": sys.executable}))
+"#;
+
+fn uv_pip_args(args: &[String]) -> Result<Vec<String>, UpdaterError> {
+    let (program, mut prefix) = python_invocation().ok_or_else(|| {
+        UpdaterError::Message(
+            crate::tr!(
+                crate::localization::current_language(),
+                updater,
+                python_missing
+            )
+            .to_owned(),
+        )
+    })?;
+    prefix.extend(["-c".to_owned(), PYTHON_ENVIRONMENT_SCRIPT.to_owned()]);
+    let output = capture_command(&program, &prefix)?;
+    ensure_success(&program, &output)?;
+    let environment = serde_json::from_str(&output.stdout)?;
+    Ok(uv_pip_args_for_environment(args, &environment))
+}
+
+fn uv_pip_args_for_environment(args: &[String], environment: &PythonEnvironment) -> Vec<String> {
+    let mut command_args = vec!["pip".to_owned()];
+    command_args.extend(
+        args.iter()
+            .filter(|arg| arg.as_str() != "--no-input")
+            .cloned(),
+    );
+    command_args.extend(["--python".to_owned(), environment.executable.clone()]);
+    if args.first().is_some_and(|arg| arg == "install") {
+        command_args.push("--no-break-system-packages".to_owned());
+    }
+    command_args
 }
 
 pub(super) fn parse_uv_updates() -> Result<Vec<PackageUpdate>, UpdaterError> {
@@ -361,9 +395,81 @@ pub(super) fn installed_rustup() -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::{extract_uv_versions, rustup_update_commands};
+    use super::{
+        PythonEnvironment, extract_uv_versions, rustup_update_commands, uv_pip_args_for_environment,
+    };
     use crate::model::PackageUpdate;
     use crate::updaters::parsers::parse_rustup_updates;
+
+    #[test]
+    fn uv_fallback_targets_the_same_python_and_preserves_pep668_protection() {
+        let environment = PythonEnvironment {
+            executable: r"C:\Python With Spaces\python.exe".to_owned(),
+        };
+        let args = ["install", "--upgrade", "--no-input", "pip", "requests"].map(str::to_owned);
+
+        assert_eq!(
+            uv_pip_args_for_environment(&args, &environment),
+            vec![
+                "pip",
+                "install",
+                "--upgrade",
+                "pip",
+                "requests",
+                "--python",
+                r"C:\Python With Spaces\python.exe",
+                "--no-break-system-packages",
+            ]
+        );
+    }
+
+    #[test]
+    fn uv_listing_targets_the_same_python_without_breaking_system_packages() {
+        let environment = PythonEnvironment {
+            executable: "/opt/uv/bin/python".to_owned(),
+        };
+        let args = ["list", "--outdated", "--format=json"].map(str::to_owned);
+
+        assert_eq!(
+            uv_pip_args_for_environment(&args, &environment),
+            vec![
+                "pip",
+                "list",
+                "--outdated",
+                "--format=json",
+                "--python",
+                "/opt/uv/bin/python",
+            ]
+        );
+    }
+
+    #[test]
+    fn uv_fallback_preserves_protection_for_all_python_environments() {
+        for executable in [
+            "/usr/bin/python3",
+            "/opt/uv/bin/python",
+            r"C:\uv\python\python.exe",
+            r"C:\project\.venv\Scripts\python.exe",
+        ] {
+            let environment = PythonEnvironment {
+                executable: executable.to_owned(),
+            };
+            let args = ["install", "--upgrade", "requests"].map(str::to_owned);
+
+            assert_eq!(
+                uv_pip_args_for_environment(&args, &environment),
+                vec![
+                    "pip",
+                    "install",
+                    "--upgrade",
+                    "requests",
+                    "--python",
+                    executable,
+                    "--no-break-system-packages",
+                ]
+            );
+        }
+    }
 
     #[test]
     fn rustup_self_update_is_not_a_toolchain_update() {

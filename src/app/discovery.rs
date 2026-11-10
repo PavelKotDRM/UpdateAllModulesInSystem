@@ -16,8 +16,8 @@ use std::thread;
 pub struct SelectionFilter {
     /// Исключить системные менеджеры.
     pub skip_system: bool,
-    /// Исключить Python-пакеты.
-    pub skip_pip: bool,
+    /// Исключить инструменты Python-пакетов (`pip` и `uv`).
+    pub skip_python: bool,
     /// Исключить инструменты разработки.
     pub skip_tools: bool,
     /// Включить только инструменты разработки.
@@ -37,7 +37,7 @@ impl SelectionFilter {
             return false;
         }
 
-        if self.skip_pip && descriptor.kind == ModuleKind::Python {
+        if self.skip_python && descriptor.kind == ModuleKind::Python {
             return false;
         }
 

@@ -664,12 +664,14 @@ mod tests {
     fn includes_descriptor_respects_skip_and_only_flags() {
         let system = make_descriptor("winget", ModuleKind::System);
         let tool = make_descriptor("rustup", ModuleKind::Tool);
-        let python = make_descriptor("pip", ModuleKind::Python);
+        let pip = make_descriptor("pip", ModuleKind::Python);
+        let uv = make_descriptor("uv", ModuleKind::Python);
 
         let mut filter = SelectionFilter::default();
         assert!(filter.includes_descriptor(&system));
         assert!(filter.includes_descriptor(&tool));
-        assert!(filter.includes_descriptor(&python));
+        assert!(filter.includes_descriptor(&pip));
+        assert!(filter.includes_descriptor(&uv));
 
         filter.skip_system = true;
         assert!(!filter.includes_descriptor(&system));
@@ -678,8 +680,9 @@ mod tests {
         filter.skip_tools = true;
         assert!(!filter.includes_descriptor(&tool));
 
-        filter.skip_pip = true;
-        assert!(!filter.includes_descriptor(&python));
+        filter.skip_python = true;
+        assert!(!filter.includes_descriptor(&pip));
+        assert!(!filter.includes_descriptor(&uv));
 
         filter = SelectionFilter::default();
         filter.only_tools = true;
@@ -689,7 +692,7 @@ mod tests {
         filter.only_tools = false;
         filter.only.insert("pip".to_owned());
         assert!(!filter.includes_descriptor(&tool));
-        assert!(filter.includes_descriptor(&python));
+        assert!(filter.includes_descriptor(&pip));
     }
 
     #[test]
