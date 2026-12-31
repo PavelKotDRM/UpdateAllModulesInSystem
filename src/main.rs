@@ -50,10 +50,7 @@ fn main() -> Result<ExitCode> {
 
 fn run_application(cli: Cli) -> Result<ExitCode> {
     validate_only_modules(&cli.only)?;
-    let raw_args: Vec<String> = std::env::args().collect();
-    let gui_mode = cli.gui || raw_args.len() == 1;
-
-    system::detach_windows_console_if_needed(gui_mode);
+    let gui_mode = cli.gui || std::env::args_os().len() == 1;
 
     let filter = build_selection_filter(&cli);
 
@@ -72,7 +69,9 @@ fn run_application(cli: Cli) -> Result<ExitCode> {
 }
 
 fn validate_only_modules(only: &[String]) -> Result<()> {
-    let available = updaters::updater_names().collect::<BTreeSet<_>>();
+    let available = updaters::updater_names()
+        .chain(["apps"])
+        .collect::<BTreeSet<_>>();
     let unknown = only
         .iter()
         .filter(|name| !available.contains(name.as_str()))
@@ -93,12 +92,16 @@ fn validate_only_modules(only: &[String]) -> Result<()> {
 
 /// Преобразует параметры CLI в фильтр реестра обновляторов.
 fn build_selection_filter(cli: &Cli) -> app::SelectionFilter {
+    let mut only = cli.only.iter().cloned().collect::<BTreeSet<_>>();
+    if only.remove("apps") {
+        only.extend(updaters::application_names().map(str::to_owned));
+    }
     app::SelectionFilter {
         skip_system: cli.skip_system,
         skip_python: cli.skip_python,
         skip_tools: cli.skip_tools,
         only_tools: cli.only_tools,
-        only: cli.only.clone().into_iter().collect::<BTreeSet<_>>(),
+        only,
     }
 }
 
@@ -112,11 +115,13 @@ fn run_cli(cli: Cli, filter: app::SelectionFilter) -> Result<ExitCode> {
         .iter()
         .any(|module| matches!(module.status, model::ModuleStatus::Error(_)));
 
-    if let Some(warning) = app::summarize_elevation_warning(&modules) {
+    if !cli.check
+        && let Some(warning) = app::summarize_elevation_warning(&modules)
+    {
         eprintln!("{warning}");
     }
 
-    println!("{}", app::render_cli_table(&modules));
+    println!("{}", app::render_cli_table(&modules, cli.verbose));
 
     if cli.check {
         return Ok(exit_code_for_failures(scan_failed, false));
@@ -186,6 +191,33 @@ mod tests {
     #[test]
     fn cli_succeeds_without_failures() {
         assert_eq!(exit_code_for_failures(false, false), ExitCode::SUCCESS);
+    }
+
+    #[test]
+    fn application_group_combines_with_explicit_modules_without_duplicate_jobs() {
+        use clap::Parser;
+        let cli = super::Cli::parse_from([
+            "update_all_modules",
+            "--check",
+            "--only",
+            "apps",
+            "--only",
+            "winget",
+            "--only",
+            "vscode",
+        ]);
+        assert!(validate_only_modules(&cli.only).is_ok());
+        let filter = super::build_selection_filter(&cli);
+        assert!(filter.only.contains("winget"));
+        assert!(!filter.only.contains("vscode-extensions"));
+        assert!(!filter.only.contains("apps"));
+        for app in crate::updaters::application_names() {
+            assert!(filter.only.contains(app));
+        }
+        assert_eq!(
+            filter.only.len(),
+            crate::updaters::application_names().count() + 1
+        );
     }
 
     #[test]

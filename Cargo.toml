@@ -1,6 +1,6 @@
 [package]
 name = "update_all_modules"
-version = "0.5.9"
+version = "0.6.0"
 edition = "2024"
 build = "build.rs"
 description = "Checks and updates system package managers and developer tools"
@@ -17,37 +17,40 @@ OriginalFilename = "update_all_modules.exe"
 InternalName = "update_all_modules"
 
 [dependencies]
-anyhow = "1"
-clap = { version = "4", features = ["derive"] }
-comfy-table = "8"
-dirs = "7"
-egui = "0.37"
-serde = { version = "1", features = ["derive"] }
-serde_json = "1"
-semver = "1"
-reqwest = { version = "0.13", default-features = false, features = ["blocking", "json", "rustls"] }
+anyhow = "1.0.105"
+clap = { version = "4.6.10", features = ["derive"] }
+comfy-table = "8.0.1"
+dirs = "7.0.0"
+egui = "0.38.1"
+quick-xml = "0.43.0"
+serde = { version = "1.0.230", features = ["derive"] }
+serde_json = "1.0.158"
+semver = "1.0.28"
+tempfile = "3.27.0"
+reqwest = { version = "0.13.6", default-features = false, features = ["blocking", "json", "rustls"] }
 
 [target.'cfg(windows)'.dependencies]
-encoding_rs = "0.8"
-eframe = { version = "0.37", default-features = false, features = [
+encoding_rs = "0.8.44"
+eframe = { version = "0.38.1", default-features = false, features = [
     "accesskit",
     "clipboard",
     "default_fonts",
     "glow",
     "links",
 ] }
-is_elevated = "0.1"
-windows-sys = { version = "0.61", features = [
+is_elevated = "0.1.2"
+windows-sys = { version = "0.101.0", features = [
     "Win32_Foundation",
     "Win32_Storage_FileSystem",
     "Win32_System_Console",
+    "Win32_System_SystemInformation",
     "Win32_System_Threading",
     "Win32_UI_Shell",
     "Win32_UI_WindowsAndMessaging",
 ] }
 
 [target.'cfg(not(windows))'.dependencies]
-eframe = { version = "0.37", default-features = false, features = [
+eframe = { version = "0.38.1", default-features = false, features = [
     "accesskit",
     "clipboard",
     "default_fonts",
@@ -58,9 +61,22 @@ eframe = { version = "0.37", default-features = false, features = [
 ] }
 
 [build-dependencies]
-vergen-gitcl = "10"
-anyhow = "1.0"
-winresource = "0.1"
+vergen-gitcl = "10.2.1"
+anyhow = "1.0.105"
+winresource = "0.1.34"
+
+# Keep the Linux screen reader bridge on zbus 6 until AccessKit ships
+# https://github.com/AccessKit/accesskit/issues/881 and atspi 0.31 is published.
+[patch.crates-io]
+accesskit_unix = { git = "https://github.com/intergrado/accesskit.git", rev = "562c67db4d5458aaa33d6169e706507e7814350e" }
+atspi = { git = "https://github.com/odilia-app/atspi.git", rev = "b2204b720ce69fb1ee826fe803f95d9e1304531e" }
+atspi-common = { git = "https://github.com/odilia-app/atspi.git", rev = "b2204b720ce69fb1ee826fe803f95d9e1304531e" }
+
+# The fork uses workspace paths. Keep the shared types and all other
+# platform adapters on their official crates.io releases.
+[patch."https://github.com/intergrado/accesskit.git"]
+accesskit = "0.25.2"
+accesskit_consumer = "0.39.3"
 
 [lints.rust]
 missing_docs = "warn"

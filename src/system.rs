@@ -9,6 +9,7 @@ const ELEVATION_STATE_PREFIX: &str = "update_all_modules_scan_";
 const ELEVATION_STATE_SUFFIX: &str = ".json";
 const ELEVATION_READY_PREFIX: &str = "update_all_modules_elevated_";
 
+#[cfg(any(test, target_os = "windows", target_os = "linux"))]
 fn forwarded_arguments(
     arguments: impl IntoIterator<Item = std::ffi::OsString>,
 ) -> Vec<std::ffi::OsString> {
@@ -420,14 +421,9 @@ pub fn command_available(program: &str) -> bool {
 /// Отсоединяет GUI-процесс Windows от консоли, созданной только для него.
 ///
 /// Окно консоли не скрывается: если приложение запущено из терминала, консоль
-/// принадлежит пользователю и остаётся без изменений. На остальных платформах
-/// функция ничего не делает.
-pub fn detach_windows_console_if_needed(gui_mode: bool) {
-    if !gui_mode {
-        return;
-    }
-
-    #[cfg(target_os = "windows")]
+/// принадлежит пользователю и остаётся без изменений.
+#[cfg(target_os = "windows")]
+pub fn detach_windows_console_if_needed() {
     unsafe {
         use windows_sys::Win32::System::Console::{FreeConsole, GetConsoleProcessList};
 

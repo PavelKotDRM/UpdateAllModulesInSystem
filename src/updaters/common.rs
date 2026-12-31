@@ -7,6 +7,36 @@ use crate::updater::{
 use std::collections::HashSet;
 use std::sync::mpsc::Sender;
 
+/// Разрешаем ссылки менеджеров версий до сопоставления с системным пакетом.
+pub(super) fn resolved_tool(program: &str) -> Result<String, UpdaterError> {
+    let path = crate::updater::find_command(program).ok_or(UpdaterError::NotInstalled)?;
+    Ok(std::fs::canonicalize(&path)
+        .map(|path| path.to_string_lossy().into_owned())
+        .unwrap_or(path))
+}
+
+/// Не переключается на другую копию программы после выбора пакетов.
+pub(super) fn verify_executable(
+    program: &str,
+    executable: &str,
+    updates: &[PackageUpdate],
+) -> Result<(), UpdaterError> {
+    if updates.iter().any(|update| {
+        update
+            .checked_executable
+            .as_deref()
+            .is_some_and(|path| path != executable)
+    }) {
+        return Err(UpdaterError::Message(crate::tr!(
+            crate::localization::current_language(),
+            updater,
+            executable_changed,
+            program = program
+        )));
+    }
+    Ok(())
+}
+
 fn command_failed(program: &str, output: &CommandOutput) -> UpdaterError {
     UpdaterError::CommandFailed {
         program: program.to_owned(),

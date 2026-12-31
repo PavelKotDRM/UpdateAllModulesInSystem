@@ -110,6 +110,7 @@ fn fetch_marketplace_batch(
     extension_ids: &[String],
     flags: u32,
 ) -> Result<HashMap<String, String>, UpdaterError> {
+    crate::updater::check_cancellation()?;
     let filters: Vec<Value> = extension_ids
         .iter()
         .map(|extension_id| {
@@ -144,6 +145,7 @@ fn fetch_open_vsx_versions(
     let mut versions = HashMap::new();
 
     for extension in installed {
+        crate::updater::check_cancellation()?;
         let Some((publisher, name)) = extension.id.split_once('.') else {
             continue;
         };
@@ -477,11 +479,11 @@ fn editor_user_dir(program: &str) -> Option<PathBuf> {
 
     #[cfg(target_os = "macos")]
     {
-        return std::env::var_os("HOME").map(PathBuf::from).map(|path| {
+        std::env::var_os("HOME").map(PathBuf::from).map(|path| {
             path.join("Library/Application Support")
                 .join(product_dir)
                 .join("User")
-        });
+        })
     }
 
     #[cfg(all(unix, not(target_os = "macos")))]
@@ -621,6 +623,7 @@ mod tests {
 
     struct SequencedExecutor {
         calls: CommandCalls,
+        cancel_during_call: Option<UpdateCancellation>,
         outputs: Mutex<VecDeque<CommandOutput>>,
     }
 
@@ -639,6 +642,9 @@ mod tests {
                 .lock()
                 .unwrap()
                 .push((program.to_owned(), args.to_vec()));
+            if let Some(token) = &self.cancel_during_call {
+                token.request_cancel();
+            }
             Ok(self
                 .outputs
                 .lock()
@@ -662,6 +668,7 @@ mod tests {
         let calls = Arc::new(Mutex::new(Vec::new()));
         let executor = SequencedExecutor {
             calls: Arc::clone(&calls),
+            cancel_during_call: None,
             outputs: Mutex::new(VecDeque::from([
                 command_output(
                     false,
@@ -702,6 +709,7 @@ mod tests {
         let calls = Arc::new(Mutex::new(Vec::new()));
         let executor = SequencedExecutor {
             calls: Arc::clone(&calls),
+            cancel_during_call: None,
             outputs: Mutex::new(VecDeque::from([
                 command_output(false, "network unavailable"),
                 command_output(true, ""),
@@ -721,9 +729,11 @@ mod tests {
 
     #[test]
     fn does_not_retry_aborted_install_after_cancellation() {
+        let cancellation = UpdateCancellation::default();
         let calls = Arc::new(Mutex::new(Vec::new()));
         let executor = SequencedExecutor {
             calls: Arc::clone(&calls),
+            cancel_during_call: Some(cancellation.clone()),
             outputs: Mutex::new(VecDeque::from([
                 command_output(
                     false,
@@ -734,11 +744,9 @@ mod tests {
         };
         let update = PackageUpdate::new("ms-python.python", "1.0.0", "2.0.0");
         let (log_sender, log_receiver) = mpsc::channel();
-        let cancellation = UpdateCancellation::default();
 
         let result = with_command_executor(Arc::new(executor), || {
             with_update_cancellation(cancellation.clone(), || {
-                let _ = cancellation.cancel();
                 install_editor_extension_with_retry("codium", "codium", &update, &log_sender)
             })
         });

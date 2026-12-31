@@ -5,20 +5,27 @@ use crate::model::ModuleKind;
 mod common;
 mod core;
 mod editor_tools;
+mod epic;
 mod http_client;
+mod installer;
+mod native;
 mod node_tools;
 mod parsers;
 mod python_tools;
 mod unix_managers;
+mod uv;
 mod windows_tools;
 
 pub use core::UpdaterDescriptor;
 use core::UpdaterSpec;
 use editor_tools::*;
+pub(crate) use epic::NAME as EPIC_NAME;
 use node_tools::*;
 use python_tools::*;
 use unix_managers::*;
+use uv::*;
 use windows_tools::*;
+pub(crate) use windows_tools::{winget_id, winget_is_non_legacy_launcher, winget_notice};
 
 const REGISTRY_SPECS: &[UpdaterSpec] = &[
     UpdaterSpec {
@@ -286,15 +293,53 @@ const REGISTRY_SPECS: &[UpdaterSpec] = &[
 
 /// Возвращает имена всех зарегистрированных обновляторов в стабильном порядке.
 pub fn updater_names() -> impl Iterator<Item = &'static str> {
-    REGISTRY_SPECS.iter().map(|spec| spec.name)
+    REGISTRY_SPECS
+        .iter()
+        .map(|spec| spec.name)
+        .chain(application_names())
 }
 
-/// Создаёт дескрипторы обновляторов в стабильном порядке [`REGISTRY_SPECS`].
+/// Группа CLI `--only apps`. Имена и порядок берём из реестра.
+pub(crate) fn application_names() -> impl Iterator<Item = &'static str> {
+    std::iter::once(EPIC_NAME).chain(native::ALL.into_iter().map(native::App::key))
+}
+
+pub(crate) fn native_title(name: &str) -> Option<&'static str> {
+    if name == EPIC_NAME {
+        return Some("Epic Games Launcher");
+    }
+    native::ALL
+        .into_iter()
+        .find(|app| app.key() == name)
+        .map(native::App::title)
+}
+
+pub(crate) fn same_native_version(left: &str, right: &str) -> bool {
+    native::same_version(left, right)
+}
+
+pub(crate) fn windows_node_path(path: &str) -> bool {
+    node_tools::is_official_windows_node_path(path)
+}
+
+/// Создаёт дескрипторы обновляторов в порядке [`updater_names`].
 pub fn registry() -> Vec<UpdaterDescriptor> {
+    scan_registry(true)
+}
+
+/// При общей проверке управляемая WinGet копия uv учитывается только в его списке.
+pub(crate) fn scan_registry(query_winget_for_uv: bool) -> Vec<UpdaterDescriptor> {
     REGISTRY_SPECS
         .iter()
         .copied()
-        .map(UpdaterSpec::into_descriptor)
+        .map(|mut spec| {
+            if spec.name == "uv" && !query_winget_for_uv {
+                spec.check = check_uv_without_winget;
+            }
+            spec.into_descriptor()
+        })
+        .chain(std::iter::once(epic::descriptor()))
+        .chain(native::ALL.into_iter().map(native::App::descriptor))
         .collect()
 }
 

@@ -12,7 +12,15 @@ pub fn stable_native_options() -> eframe::NativeOptions {
         desired_maximum_frame_latency: Some(2),
     };
 
+    let mut viewport = egui::ViewportBuilder::default()
+        .with_inner_size([1110.0, 750.0])
+        .with_min_inner_size([500.0, 460.0]);
+    if let Ok(icon) = eframe::icon_data::from_png_bytes(include_bytes!("gui/app.png")) {
+        viewport = viewport.with_icon(icon);
+    }
+
     let options = eframe::NativeOptions {
+        viewport,
         dithering: false,
         #[cfg(not(target_os = "windows"))]
         wgpu_options: eframe::WgpuConfiguration::default().with_surface_config(surface),
@@ -83,6 +91,7 @@ mod tests {
         let options = stable_native_options();
 
         assert!(!options.dithering);
+        assert!(options.viewport.icon.is_some());
         #[cfg(target_os = "windows")]
         {
             assert_eq!(options.renderer, eframe::Renderer::Glow);

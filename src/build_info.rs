@@ -3,11 +3,13 @@
 /// Версия пакета из `Cargo.toml`.
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 
-/// Полный идентификатор Git-коммита.
-pub const GIT_HASH: &str = env!("VERGEN_GIT_SHA");
-
-/// Признак наличия незакоммиченных изменений при сборке.
-pub const GIT_DIRTY: &str = env!("VERGEN_GIT_DIRTY");
+// В исходниках из архива без .git vergen может не задать ни одной переменной.
+fn git_field(value: Option<&'static str>) -> &'static str {
+    match value {
+        None | Some("" | "VERGEN_IDEMPOTENT_OUTPUT") => "—",
+        Some(value) => value,
+    }
+}
 
 /// Сгруппированная информация о приложении, исходниках и компиляции.
 pub fn details(
@@ -25,10 +27,13 @@ pub fn details(
         (
             labels.git,
             vec![
-                (labels.branch, env!("VERGEN_GIT_BRANCH")),
-                ("SHA", GIT_HASH),
-                (labels.commit_time, env!("VERGEN_GIT_COMMIT_TIMESTAMP")),
-                (labels.dirty, GIT_DIRTY),
+                (labels.branch, git_field(option_env!("VERGEN_GIT_BRANCH"))),
+                ("SHA", git_field(option_env!("VERGEN_GIT_SHA"))),
+                (
+                    labels.commit_time,
+                    git_field(option_env!("VERGEN_GIT_COMMIT_TIMESTAMP")),
+                ),
+                (labels.dirty, git_field(option_env!("VERGEN_GIT_DIRTY"))),
             ],
         ),
         (
@@ -51,8 +56,17 @@ pub fn details(
 
 #[cfg(test)]
 mod tests {
-    use super::details;
+    use super::{details, git_field};
     use crate::localization::Language;
+
+    #[test]
+    fn missing_git_info_does_not_imply_a_clean_checkout() {
+        for value in [None, Some(""), Some("VERGEN_IDEMPOTENT_OUTPUT")] {
+            assert_eq!(git_field(value), "—");
+        }
+        assert_eq!(git_field(Some("false")), "false");
+        assert_eq!(git_field(Some("commit123")), "commit123");
+    }
 
     #[test]
     fn detailed_build_info_covers_source_compiler_and_target() {

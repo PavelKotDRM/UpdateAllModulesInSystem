@@ -1,6 +1,6 @@
 //! Обновляторы Windows-инструментов: `winget`, `choco`, Windows Update и MSYS2.
 
-use crate::model::PackageUpdate;
+use crate::model::{ModuleNotice, PackageUpdate};
 use crate::system;
 use crate::updater::{CommandOutput, UpdaterError, capture_command, find_command, stream_command};
 use crate::updaters::common::stream_checked;
@@ -105,6 +105,7 @@ pub(super) fn winget_check_updates() -> Result<Vec<PackageUpdate>, UpdaterError>
         &[
             "upgrade".to_owned(),
             "--accept-source-agreements".to_owned(),
+            "--disable-interactivity".to_owned(),
         ],
     )?;
     let updates = parse_winget_updates(&output.merged_text());
@@ -127,18 +128,20 @@ pub(super) fn winget_check_updates() -> Result<Vec<PackageUpdate>, UpdaterError>
 
 fn winget_reports_no_upgrades(output: &CommandOutput) -> bool {
     let text = output.merged_text().to_ascii_lowercase();
-    output.exit_code == Some(0x8a15002b_u32 as i32)
-        || [
-            "no applicable upgrade found",
-            "no installed package found matching input criteria",
-            "no upgrades available",
-        ]
-        .iter()
-        .any(|message| text.contains(message))
+    matches!(
+        output.exit_code.map(|code| code as u32),
+        Some(0x8a150014 | 0x8a15002b)
+    ) || [
+        "no applicable upgrade found",
+        "no installed package found matching input criteria",
+        "no upgrades available",
+    ]
+    .iter()
+    .any(|message| text.contains(message))
 }
 
 fn winget_target_version_is_installed(update: &PackageUpdate) -> Result<bool, UpdaterError> {
-    let (display_name, _, _) = winget_target_from_update_name(&update.name);
+    let display_name = WingetTarget::parse(&update.name).display;
     if !display_name.contains(&update.current_version) {
         return Ok(false);
     }
@@ -175,41 +178,139 @@ fn winget_list_contains_version(text: &str, package_name: &str, version: &str) -
         .any(|rest| rest.split_whitespace().any(|field| field == version))
 }
 
+const EPIC_LAUNCHER_ID: &str = "EpicGames.EpicGamesLauncher";
+
+struct WingetTarget<'a> {
+    display: &'a str,
+    id: Option<&'a str>,
+}
+
+impl<'a> WingetTarget<'a> {
+    fn parse(name: &'a str) -> Self {
+        let raw = name.strip_prefix("winget:").unwrap_or(name).trim();
+        if let Some((display, id)) = raw.rsplit_once(" | ")
+            && !id.trim().is_empty()
+        {
+            return Self {
+                display: display.trim(),
+                id: Some(id.trim()),
+            };
+        }
+        Self {
+            display: raw,
+            id: None,
+        }
+    }
+
+    fn is_epic_launcher(&self) -> bool {
+        if let Some(id) = self.id
+            && !id.ends_with('…')
+            && !id.ends_with("...")
+        {
+            return id.eq_ignore_ascii_case(EPIC_LAUNCHER_ID);
+        }
+        // В узкой консоли WinGet иногда обрезает идентификатор.
+        [
+            EPIC_LAUNCHER_ID,
+            "Epic Games Launcher",
+            "Epic Games Launcher (Preview)",
+            "Epic Games Launcher (Legacy)",
+        ]
+        .iter()
+        .any(|name| self.display.eq_ignore_ascii_case(name))
+    }
+}
+
+/// Идентификатор из отдельной колонки WinGet. Название само по себе не доказывает совпадение.
+pub(crate) fn winget_id(update: &PackageUpdate) -> Option<&str> {
+    WingetTarget::parse(&update.name).id
+}
+
+fn epic_legacy_version(version: &str) -> bool {
+    let version = version.trim_start_matches(['v', 'V']);
+    version.starts_with("1.")
+        && version.split('.').count() == 4
+        && version.split('.').all(|part| part.parse::<u32>().is_ok())
+}
+
+pub(crate) fn winget_is_non_legacy_launcher(update: &PackageUpdate) -> bool {
+    !epic_legacy_version(&update.current_version)
+        && WingetTarget::parse(&update.name).is_epic_launcher()
+}
+
+/// WinGet сопоставляет новый лаунчер 0.x с MSI старой ветки 1.x.y.z.
+/// Устанавливать Legacy можно только поверх подтверждённой версии Legacy.
+pub(crate) fn winget_notice(update: &PackageUpdate) -> Option<ModuleNotice> {
+    (winget_is_non_legacy_launcher(update) && epic_legacy_version(&update.available_version)).then(
+        || ModuleNotice::EpicLauncherLegacy {
+            current: update.current_version.clone(),
+            legacy: update.available_version.clone(),
+        },
+    )
+}
+
+// Между сканированием и подтверждением пользователь мог сменить ветку.
+// Повторно проверяем обе версии и не выбираем одну из нескольких установок.
+fn epic_launcher_still_matches(selected: &PackageUpdate) -> Result<bool, UpdaterError> {
+    let output = capture_command(
+        "winget",
+        &[
+            "list".to_owned(),
+            "--id".to_owned(),
+            EPIC_LAUNCHER_ID.to_owned(),
+            "--exact".to_owned(),
+            "--source".to_owned(),
+            "winget".to_owned(),
+            "--disable-interactivity".to_owned(),
+        ],
+    )?;
+    let entries = parse_winget_updates(&output.merged_text());
+    Ok(output.success
+        && matches!(entries.as_slice(), [entry]
+            if WingetTarget::parse(&entry.name).is_epic_launcher()
+                && entry.current_version == selected.current_version
+                && entry.available_version == selected.available_version))
+}
+
 pub(super) fn winget_apply_updates(
     force_yes: bool,
     selected_updates: &[PackageUpdate],
     log_sender: &Sender<String>,
 ) -> Result<(), UpdaterError> {
-    if selected_updates.is_empty() {
-        let mut args = vec![
-            "upgrade".to_owned(),
-            "--all".to_owned(),
-            "--include-unknown".to_owned(),
-            "--accept-source-agreements".to_owned(),
-            "--accept-package-agreements".to_owned(),
-        ];
-        if force_yes {
-            args.push("--silent".to_owned());
-        }
-        return stream_checked("winget", &args, log_sender);
-    }
-
     let mut failed_packages = Vec::new();
 
     for update in selected_updates {
-        let (display_name, target_kind, target_value) =
-            winget_target_from_update_name(&update.name);
+        if let Some(notice) = winget_notice(update) {
+            let _ = log_sender.send(notice.label());
+            continue;
+        }
+        let target = WingetTarget::parse(&update.name);
         let mut args = vec!["upgrade".to_owned()];
-        match target_kind {
-            WingetTargetKind::Id => {
-                args.push("--id".to_owned());
-                args.push(target_value.to_owned());
-                args.push("--exact".to_owned());
+        let is_launcher = target.is_epic_launcher();
+        if is_launcher {
+            if !epic_launcher_still_matches(update)? {
+                let reason = crate::tr!(
+                    crate::localization::current_language(),
+                    updater,
+                    epic_launcher_recheck
+                );
+                let _ = log_sender.send(reason.to_owned());
+                failed_packages.push(reason.to_owned());
+                continue;
             }
-            WingetTargetKind::Name => {
-                args.push("--name".to_owned());
-                args.push(target_value.to_owned());
-            }
+            args.extend([
+                "--id".to_owned(),
+                EPIC_LAUNCHER_ID.to_owned(),
+                "--exact".to_owned(),
+                "--source".to_owned(),
+                "winget".to_owned(),
+                "--version".to_owned(),
+                update.available_version.clone(),
+            ]);
+        } else if let Some(id) = target.id {
+            args.extend(["--id".to_owned(), id.to_owned(), "--exact".to_owned()]);
+        } else {
+            args.extend(["--name".to_owned(), target.display.to_owned()]);
         }
         args.extend([
             "--accept-source-agreements".to_owned(),
@@ -221,15 +322,22 @@ pub(super) fn winget_apply_updates(
 
         let output = stream_command("winget", &args, log_sender)?;
         if !output.success {
-            let reason = winget_failure_reason(&output, &target_value);
+            let package_id = if is_launcher {
+                EPIC_LAUNCHER_ID
+            } else {
+                target.id.unwrap_or(target.display)
+            };
+            let hint = winget_failure_hint(&output, package_id);
+            let reason = hint.clone().unwrap_or_else(|| winget_error_output(&output));
             let _ = log_sender.send(crate::tr!(
                 crate::localization::current_language(),
                 updater,
                 winget_package_update_failed,
-                package = display_name,
+                package = target.display,
                 reason = reason
             ));
-            failed_packages.push(display_name);
+            // CLI без --verbose печатает только итоговую ошибку.
+            failed_packages.push(hint.unwrap_or_else(|| target.display.to_owned()));
         }
     }
 
@@ -246,7 +354,20 @@ pub(super) fn winget_apply_updates(
     }
 }
 
-fn winget_failure_reason(output: &CommandOutput, package_id: &str) -> String {
+fn winget_failure_hint(output: &CommandOutput, package_id: &str) -> Option<String> {
+    let code = || {
+        output
+            .exit_code
+            .map_or_else(|| "—".to_owned(), |code| format!("0x{code:08X}"))
+    };
+    if package_id.eq_ignore_ascii_case(EPIC_LAUNCHER_ID) {
+        return Some(crate::tr!(
+            crate::localization::current_language(),
+            updater,
+            epic_launcher_failed,
+            code = code()
+        ));
+    }
     let merged = output.merged_text();
     let merged_lower = merged.to_ascii_lowercase();
 
@@ -254,23 +375,30 @@ fn winget_failure_reason(output: &CommandOutput, package_id: &str) -> String {
         || merged_lower.contains("0x80072ee2")
         || merged_lower.contains("internetopenurl() failed")
     {
-        return crate::tr!(
+        return Some(crate::tr!(
             crate::localization::current_language(),
             updater,
             winget_download_timeout,
             package_id = package_id
-        );
+        ));
     }
 
-    if merged_lower.contains("install technology is different") {
-        return crate::tr!(
+    if output.exit_code == Some(0x8a15008e_u32 as i32)
+        || merged_lower.contains("0x8a15008e")
+        || merged_lower.contains("install technology is different")
+    {
+        return Some(crate::tr!(
             crate::localization::current_language(),
             updater,
             winget_install_method_changed,
-            package_id = package_id
-        );
+            package_id = package_id,
+            code = code()
+        ));
     }
+    None
+}
 
+fn winget_error_output(output: &CommandOutput) -> String {
     if !output.stderr.trim().is_empty() {
         return output.stderr.trim().to_owned();
     }
@@ -296,32 +424,6 @@ fn winget_failure_reason(output: &CommandOutput, package_id: &str) -> String {
             .exit_code
             .map_or_else(|| "None".to_owned(), |code| code.to_string())
     )
-}
-
-enum WingetTargetKind {
-    Id,
-    Name,
-}
-
-fn winget_target_from_update_name(update_name: &str) -> (String, WingetTargetKind, String) {
-    let raw = update_name
-        .strip_prefix("winget:")
-        .unwrap_or(update_name)
-        .trim();
-
-    if let Some((display, package_id)) = raw.rsplit_once(" | ") {
-        let display = display.trim();
-        let package_id = package_id.trim();
-        if !package_id.is_empty() {
-            return (
-                display.to_owned(),
-                WingetTargetKind::Id,
-                package_id.to_owned(),
-            );
-        }
-    }
-
-    (raw.to_owned(), WingetTargetKind::Name, raw.to_owned())
 }
 
 pub(super) fn chocolatey_installed() -> bool {
@@ -665,6 +767,94 @@ mod tests {
     }
 
     #[test]
+    fn epic_cross_edition_detection_is_limited_to_the_launcher_and_legacy_versions() {
+        let launcher = "winget:Epic Games Launcher | EpicGames.EpicGamesLauncher";
+        for name in [
+            launcher,
+            "winget:Epic Games Launcher (Preview) | EPICGAMES.EPICGAMESLAUNCHER",
+            "winget:Epic Games Launcher | EpicGames.EpicGame…",
+            "winget:Epic Games Launcher",
+        ] {
+            let update = PackageUpdate::new(name, "0.139.0+build", "1.3.210.0");
+            assert!(winget_notice(&update).is_some(), "{name}");
+        }
+        for current in ["Unknown", "Неизвестно", "1.0.0", "0.139.0"] {
+            let update = PackageUpdate::new(launcher, current, "v1.3.210.0");
+            assert!(winget_notice(&update).is_some(), "{current}");
+        }
+        for (name, current, next) in [
+            (launcher, "1.3.204.0", "1.3.210.0"),
+            (launcher, "0.138.0", "0.139.0"),
+            (launcher, "0.139.0", "1.0.0"),
+            (
+                "winget:Epic Online Services | EpicGames.EpicOnlineServices",
+                "0.139.0",
+                "1.3.210.0",
+            ),
+            (
+                "winget:Epic Games Launcher | EpicGames.EpicGamesLauncherBeta",
+                "0.139.0",
+                "1.3.210.0",
+            ),
+        ] {
+            let update = PackageUpdate::new(name, current, next);
+            assert!(winget_notice(&update).is_none(), "{update:?}");
+        }
+    }
+
+    #[test]
+    fn empty_or_stale_winget_selection_cannot_start_a_blanket_upgrade() {
+        // Любое обращение к winget вызовет панику в этом исполнителе.
+        let executor = Msys2CheckExecutor {
+            output: msys2_output(true, "", ""),
+        };
+        let (tx, rx) = std::sync::mpsc::channel();
+        let stale = PackageUpdate::new(
+            "winget:Epic Games Launcher | EpicGames.EpicGamesLauncher",
+            "0.139.0",
+            "1.3.210.0",
+        );
+        with_command_executor(Arc::new(executor), || {
+            winget_apply_updates(true, &[], &tx).unwrap();
+            winget_apply_updates(true, &[stale], &tx).unwrap();
+        });
+        assert!(rx.try_recv().unwrap().contains("Legacy 1.3.210.0"));
+    }
+
+    #[test]
+    fn epic_installer_error_never_recommends_uninstalling_the_launcher() {
+        let output = CommandOutput {
+            stdout: "The install technology is different".to_owned(),
+            stderr: String::new(),
+            exit_code: Some(0x8a150003_u32 as i32),
+            success: false,
+        };
+        let reason = winget_failure_hint(&output, EPIC_LAUNCHER_ID).unwrap();
+        assert!(reason.contains("0x8A150003"));
+        assert!(reason.contains("launcher settings"));
+        assert!(!reason.contains("uninstall"));
+    }
+
+    #[test]
+    fn winget_method_mismatch_recognizes_localized_errors_without_suggesting_uninstall() {
+        let output = CommandOutput {
+            stdout: "Другой тип установщика".into(),
+            stderr: String::new(),
+            exit_code: Some(0x8a15008e_u32 as i32),
+            success: false,
+        };
+        let reason = winget_failure_hint(&output, "Vendor.App").unwrap();
+        assert!(reason.contains("Vendor.App"));
+        assert!(reason.contains("0x8A15008E"));
+        assert!(!reason.contains("uninstall"));
+        let ru = crate::localization::with_language(crate::localization::Language::Russian, || {
+            winget_failure_hint(&output, "Vendor.App").unwrap()
+        });
+        assert!(ru.contains("исходный менеджер"));
+        assert!(!ru.contains("uninstall"));
+    }
+
+    #[test]
     fn winget_failure_explains_internet_timeout() {
         let output = CommandOutput {
             stdout: "Downloading https://github.com/Kitware/CMake/releases/download/v4.4.3/cmake-4.4.3-windows-x86_64.msi\nAn unexpected error occurred while executing the command:\nInternetOpenUrl() failed.\n0x80072ee2 : unknown error".to_owned(),
@@ -673,7 +863,7 @@ mod tests {
             success: false,
         };
 
-        let reason = winget_failure_reason(&output, "Kitware.CMake");
+        let reason = winget_failure_hint(&output, "Kitware.CMake").unwrap();
 
         assert!(reason.contains("download timed out"));
         assert!(reason.contains("proxy"));
@@ -690,6 +880,12 @@ mod tests {
             success: false,
         };
         assert!(winget_reports_no_upgrades(&no_upgrades));
+        let localized = CommandOutput {
+            stdout: "Не найдено установленных пакетов".into(),
+            exit_code: Some(0x8a150014_u32 as i32),
+            ..no_upgrades
+        };
+        assert!(winget_reports_no_upgrades(&localized));
 
         let failure = CommandOutput {
             stdout: String::new(),

@@ -1,222 +1,105 @@
-//! Обновляторы для Python-экосистемы (`pip`, `uv`) и `rustup`.
+//! Пакеты Python через pip и uv, а также обновление rustup.
 
+use super::common::{
+    check_with_parser, ensure_success, selected_package_names, stream_checked, verify_executable,
+};
+use super::parsers::parse_rustup_updates;
+use super::uv::uv_installed;
+use crate::localization::current_language;
 use crate::model::PackageUpdate;
 use crate::system;
 use crate::updater::{
-    CommandOutput, UpdaterError, capture_command, command_exists, stream_command,
+    UpdaterError, capture_command, capture_configured, command_paths, is_update_cancelled,
 };
-use crate::updaters::common::{
-    check_with_parser, ensure_success, selected_package_names, stream_checked,
-};
-use crate::updaters::parsers::parse_rustup_updates;
 use serde::Deserialize;
+use std::collections::HashSet;
+use std::path::Path;
 use std::sync::mpsc::Sender;
 
-pub(super) fn python_invocation() -> Option<(String, Vec<String>)> {
-    if command_exists("python") {
-        Some(("python".to_owned(), Vec::new()))
-    } else if command_exists("python3") {
-        Some(("python3".to_owned(), Vec::new()))
-    } else if command_exists("py") {
-        Some(("py".to_owned(), vec!["-3".to_owned()]))
-    } else {
-        None
-    }
-}
-
-pub(super) fn run_python_module(args: &[String]) -> Result<CommandOutput, UpdaterError> {
-    let (program, mut prefix) = python_invocation().ok_or_else(|| {
-        UpdaterError::Message(
-            crate::tr!(
-                crate::localization::current_language(),
-                updater,
-                python_missing
-            )
-            .to_owned(),
-        )
-    })?;
-    prefix.push("-m".to_owned());
-    prefix.push("pip".to_owned());
-    prefix.extend(args.iter().cloned());
-    capture_command(&program, &prefix)
-}
-
-pub(super) fn stream_python_module(
-    args: &[String],
-    log_sender: &Sender<String>,
-) -> Result<(), UpdaterError> {
-    let (program, mut prefix) = python_invocation().ok_or_else(|| {
-        UpdaterError::Message(
-            crate::tr!(
-                crate::localization::current_language(),
-                updater,
-                python_missing
-            )
-            .to_owned(),
-        )
-    })?;
-    prefix.push("-m".to_owned());
-    prefix.push("pip".to_owned());
-    prefix.extend(args.iter().cloned());
-    let output = stream_command(&program, &prefix, log_sender)?;
-    if output.success {
-        Ok(())
-    } else {
-        Err(UpdaterError::CommandFailed {
-            program,
-            code: output.exit_code,
-            stderr: output.stderr,
-        })
-    }
-}
-
-pub(super) fn parse_pip_updates() -> Result<Vec<PackageUpdate>, UpdaterError> {
-    #[derive(Debug, Deserialize)]
-    struct PipPackage {
-        name: String,
-        version: String,
-        latest_version: String,
-    }
-
-    let output = run_python_module(&[
-        "list".to_owned(),
-        "--outdated".to_owned(),
-        "--format=json".to_owned(),
-    ])?;
-    ensure_success("python -m pip", &output)?;
-    let packages: Vec<PipPackage> = serde_json::from_str(&output.stdout)?;
-    Ok(packages
-        .into_iter()
-        .map(|package| PackageUpdate::new(package.name, package.version, package.latest_version))
-        .collect())
-}
-
-pub(super) fn apply_pip_updates(
-    force_yes: bool,
-    selected_updates: &[PackageUpdate],
-    log_sender: &Sender<String>,
-) -> Result<(), UpdaterError> {
-    let updates = if selected_updates.is_empty() {
-        match parse_pip_updates() {
-            Ok(values) => values,
-            Err(error) if uv_installed() => {
-                let _ = log_sender.send(crate::tr!(
-                    crate::localization::current_language(),
-                    updater,
-                    pip_list_failed_fallback,
-                    error = error
-                ));
-                parse_uv_updates()?
-            }
-            Err(error) => return Err(error),
-        }
-    } else {
-        selected_updates.to_vec()
-    };
-
-    if updates.is_empty() {
-        let _ = log_sender.send(
-            crate::tr!(
-                crate::localization::current_language(),
-                updater,
-                pip_updates_not_found
-            )
-            .to_owned(),
-        );
-        return Ok(());
-    }
-
-    let mut args = vec!["install".to_owned(), "--upgrade".to_owned()];
-    if force_yes {
-        args.push("--no-input".to_owned());
-    }
-    args.extend(updates.into_iter().map(|update| update.name));
-
-    match stream_python_module(&args, log_sender) {
-        Ok(()) => Ok(()),
-        Err(error) if uv_installed() => {
-            let _ = log_sender.send(crate::tr!(
-                crate::localization::current_language(),
-                updater,
-                pip_update_failed_fallback,
-                error = error
-            ));
-            run_uv_pip_stream(&args, log_sender)
-        }
-        Err(error) => Err(error),
-    }
-}
-
-pub(super) fn installed_pip() -> bool {
-    python_invocation().is_some()
-}
-
-pub(super) fn check_pip_updates() -> Result<Vec<PackageUpdate>, UpdaterError> {
-    match parse_pip_updates() {
-        Ok(updates) => Ok(updates),
-        Err(_) if uv_installed() => parse_uv_updates(),
-        Err(error) => Err(error),
-    }
-}
-
-pub(super) fn uv_installed() -> bool {
-    system::command_available("uv")
-}
-
-pub(super) fn run_uv_self_capture(args: &[String]) -> Result<CommandOutput, UpdaterError> {
-    let mut command_args = vec!["self".to_owned()];
-    command_args.extend(args.iter().cloned());
-    capture_command("uv", &command_args)
-}
-
-pub(super) fn run_uv_self_stream(
-    args: &[String],
-    log_sender: &Sender<String>,
-) -> Result<(), UpdaterError> {
-    let mut command_args = vec!["self".to_owned()];
-    command_args.extend(args.iter().cloned());
-    stream_checked("uv", &command_args, log_sender)
-}
-
-pub(super) fn run_uv_pip_capture(args: &[String]) -> Result<CommandOutput, UpdaterError> {
-    let command_args = uv_pip_args(args)?;
-    capture_command("uv", &command_args)
-}
-
-pub(super) fn run_uv_pip_stream(
-    args: &[String],
-    log_sender: &Sender<String>,
-) -> Result<(), UpdaterError> {
-    let command_args = uv_pip_args(args)?;
-    stream_checked("uv", &command_args, log_sender)
-}
-
-#[derive(Deserialize)]
+#[derive(Debug, Deserialize)]
 struct PythonEnvironment {
     executable: String,
 }
 
-const PYTHON_ENVIRONMENT_SCRIPT: &str = r#"
-import json, sys
-print(json.dumps({"executable": sys.executable}))
-"#;
+const PYTHON_ENVIRONMENT_SCRIPT: &str = r#"import json, sys; sys.exit(1) if sys.version_info.major != 3 else print(json.dumps({"executable": sys.executable}))"#;
 
-fn uv_pip_args(args: &[String]) -> Result<Vec<String>, UpdaterError> {
-    let (program, mut prefix) = python_invocation().ok_or_else(|| {
-        UpdaterError::Message(
-            crate::tr!(
-                crate::localization::current_language(),
-                updater,
-                python_missing
-            )
-            .to_owned(),
+fn probe_python(program: &str, launcher: bool) -> Option<PythonEnvironment> {
+    let mut args = Vec::new();
+    if launcher {
+        args.push("-3".to_owned());
+    }
+    args.extend(["-I", "-B", "-c", PYTHON_ENVIRONMENT_SCRIPT].map(str::to_owned));
+    // WindowsApps может содержать как рабочий Python, так и заглушку Store
+    // (9009). Не запускаем ярлык без аргументов и не разрешаем установку.
+    let output = capture_configured(program, &args, |command| {
+        command
+            .env("PYTHON_MANAGER_AUTOMATIC_INSTALL", "false")
+            .env_remove("PYLAUNCHER_ALLOW_INSTALL")
+            .env_remove("PYLAUNCHER_ALWAYS_INSTALL")
+            .stdin(std::process::Stdio::null());
+    })
+    .ok()?;
+    if !output.success {
+        return None;
+    }
+    let environment: PythonEnvironment = serde_json::from_str(output.stdout.trim()).ok()?;
+    Path::new(&environment.executable)
+        .is_absolute()
+        .then_some(environment)
+}
+
+fn python_environment() -> Result<PythonEnvironment, UpdaterError> {
+    let mut seen = HashSet::new();
+    for program in ["python", "python3", "py"] {
+        for path in command_paths(program) {
+            if is_update_cancelled() {
+                return Err(UpdaterError::NotInstalled);
+            }
+            if seen.insert(path.clone())
+                && let Some(environment) = probe_python(&path, program == "py")
+            {
+                return Ok(environment);
+            }
+        }
+    }
+
+    // uv может знать об установленном Python, для которого ещё нет команды в PATH.
+    if !is_update_cancelled()
+        && uv_installed()
+        && let Ok(output) = capture_command(
+            "uv",
+            &[
+                "python",
+                "find",
+                "--system",
+                "--no-project",
+                "--offline",
+                "--no-python-downloads",
+                "--no-cache",
+            ]
+            .map(str::to_owned),
         )
-    })?;
-    prefix.extend(["-c".to_owned(), PYTHON_ENVIRONMENT_SCRIPT.to_owned()]);
-    let output = capture_command(&program, &prefix)?;
-    ensure_success(&program, &output)?;
-    let environment = serde_json::from_str(&output.stdout)?;
-    Ok(uv_pip_args_for_environment(args, &environment))
+        && output.success
+        && let path = output.stdout.trim()
+        && Path::new(path).is_absolute()
+        && let Some(environment) = probe_python(path, false)
+    {
+        return Ok(environment);
+    }
+    Err(UpdaterError::NotInstalled)
+}
+
+pub(super) fn installed_pip() -> bool {
+    // Окончательная проверка выполняется один раз в python_environment.
+    ["python", "python3", "py", "uv"]
+        .into_iter()
+        .any(system::command_available)
+}
+
+fn pip_args(args: &[String]) -> Vec<String> {
+    let mut command_args = vec!["-m".to_owned(), "pip".to_owned()];
+    command_args.extend_from_slice(args);
+    command_args
 }
 
 fn uv_pip_args_for_environment(args: &[String], environment: &PythonEnvironment) -> Vec<String> {
@@ -227,125 +110,146 @@ fn uv_pip_args_for_environment(args: &[String], environment: &PythonEnvironment)
             .cloned(),
     );
     command_args.extend(["--python".to_owned(), environment.executable.clone()]);
+    command_args.push("--no-python-downloads".to_owned());
     if args.first().is_some_and(|arg| arg == "install") {
         command_args.push("--no-break-system-packages".to_owned());
     }
     command_args
 }
 
-pub(super) fn parse_uv_updates() -> Result<Vec<PackageUpdate>, UpdaterError> {
-    #[derive(Debug, Deserialize)]
-    struct UvPackage {
+fn list_packages(
+    environment: &PythonEnvironment,
+    use_uv: bool,
+) -> Result<Vec<PackageUpdate>, UpdaterError> {
+    #[derive(Deserialize)]
+    struct Package {
         name: String,
         version: String,
         latest_version: String,
     }
 
-    let output = run_uv_pip_capture(&[
-        "list".to_owned(),
-        "--outdated".to_owned(),
-        "--format=json".to_owned(),
-    ])?;
-    ensure_success("uv pip", &output)?;
-    let packages: Vec<UvPackage> = serde_json::from_str(&output.stdout)?;
+    let args = ["list", "--outdated", "--format=json"].map(str::to_owned);
+    let (program, args) = if use_uv {
+        ("uv", uv_pip_args_for_environment(&args, environment))
+    } else {
+        (environment.executable.as_str(), pip_args(&args))
+    };
+    let output = capture_command(program, &args)?;
+    if !use_uv
+        && !output.success
+        && output.stderr.lines().any(|line| {
+            line.trim_end().ends_with("No module named pip")
+                || line.trim_end().ends_with("No module named 'pip'")
+        })
+    {
+        // У uv-managed Python и новых виртуальных окружений pip может отсутствовать.
+        // pip_updates попробует uv, сохраняя тот же интерпретатор.
+        return Err(UpdaterError::NotInstalled);
+    }
+    ensure_success(if use_uv { "uv pip" } else { "python -m pip" }, &output)?;
+    let packages: Vec<Package> = serde_json::from_str(&output.stdout)?;
+    if packages.is_empty() && output.stderr.contains("Could not fetch URL") {
+        // pip может вернуть пустой JSON с кодом 0 при недоступном индексе.
+        return Err(UpdaterError::Message(
+            crate::tr!(current_language(), updater, pip_index_unavailable).to_owned(),
+        ));
+    }
     Ok(packages
         .into_iter()
-        .map(|package| PackageUpdate::new(package.name, package.version, package.latest_version))
+        .map(|package| {
+            let mut update =
+                PackageUpdate::new(package.name, package.version, package.latest_version);
+            update.checked_executable = Some(environment.executable.clone());
+            update
+        })
         .collect())
 }
 
-pub(super) fn check_uv_updates() -> Result<Vec<PackageUpdate>, UpdaterError> {
-    let current = current_uv_version()?;
-    let output = run_uv_self_capture(&["update".to_owned(), "--dry-run".to_owned()])?;
-    ensure_success("uv", &output)?;
-    let versions = extract_uv_versions(&output.merged_text());
-
-    if versions.is_empty() {
-        return Ok(Vec::new());
-    }
-
-    if versions.len() == 1 {
-        if versions[0] == current {
-            return Ok(Vec::new());
+fn pip_updates(
+    environment: &PythonEnvironment,
+    log_sender: Option<&Sender<String>>,
+) -> Result<Vec<PackageUpdate>, UpdaterError> {
+    match list_packages(environment, false) {
+        Err(error) if !is_update_cancelled() && uv_installed() => {
+            if let Some(log) = log_sender {
+                let _ = log.send(crate::tr!(
+                    current_language(),
+                    updater,
+                    pip_list_failed_fallback,
+                    error = error
+                ));
+            }
+            list_packages(environment, true)
         }
-
-        return Ok(vec![PackageUpdate::new("uv", current, versions[0].clone())]);
+        result => result,
     }
-
-    let available_version = versions
-        .into_iter()
-        .rev()
-        .find(|version| version != &current)
-        .unwrap_or_else(|| current.clone());
-
-    if available_version == current {
-        return Ok(Vec::new());
-    }
-
-    Ok(vec![PackageUpdate::new("uv", current, available_version)])
 }
 
-pub(super) fn apply_uv_updates(
+pub(super) fn check_pip_updates() -> Result<Vec<PackageUpdate>, UpdaterError> {
+    pip_updates(&python_environment()?, None)
+}
+
+pub(super) fn apply_pip_updates(
     force_yes: bool,
     selected_updates: &[PackageUpdate],
     log_sender: &Sender<String>,
 ) -> Result<(), UpdaterError> {
-    if selected_updates.is_empty() && check_uv_updates()?.is_empty() {
-        let _ = log_sender.send(
-            crate::tr!(
-                crate::localization::current_language(),
-                updater,
-                uv_updates_not_found
-            )
-            .to_owned(),
-        );
+    let environment = python_environment()?;
+    verify_executable("Python", &environment.executable, selected_updates)?;
+    let updates = if selected_updates.is_empty() {
+        pip_updates(&environment, Some(log_sender))?
+    } else {
+        selected_updates.to_vec()
+    };
+
+    if updates.is_empty() {
+        let _ = log_sender
+            .send(crate::tr!(current_language(), updater, pip_updates_not_found).to_owned());
         return Ok(());
     }
 
-    // `uv self update` неинтерактивна и не поддерживает флаги подтверждения
-    let _ = force_yes;
-    let args = vec!["update".to_owned()];
-
-    run_uv_self_stream(&args, log_sender)
-}
-
-fn current_uv_version() -> Result<String, UpdaterError> {
-    let output = run_uv_self_capture(&["version".to_owned(), "--short".to_owned()])?;
-    ensure_success("uv", &output)?;
-    let version = output.stdout.trim();
-    if version.is_empty() {
-        return Err(UpdaterError::Message(
-            crate::tr!(
-                crate::localization::current_language(),
+    let mut args = vec!["install".to_owned(), "--upgrade".to_owned()];
+    if force_yes {
+        args.push("--no-input".to_owned());
+    }
+    for update in updates {
+        if !valid_package_name(&update.name) {
+            return Err(UpdaterError::Message(crate::tr!(
+                current_language(),
                 updater,
-                uv_current_version_unknown
-            )
-            .to_owned(),
-        ));
+                invalid_package_name,
+                manager = "pip",
+                package = update.name
+            )));
+        }
+        args.push(update.name);
     }
 
-    Ok(version.trim_start_matches('v').to_owned())
+    let _ = log_sender.send(format!("Python: {}", environment.executable));
+    match stream_checked(&environment.executable, &pip_args(&args), log_sender) {
+        Err(error) if !is_update_cancelled() && uv_installed() => {
+            let _ = log_sender.send(crate::tr!(
+                current_language(),
+                updater,
+                pip_update_failed_fallback,
+                error = error
+            ));
+            stream_checked(
+                "uv",
+                &uv_pip_args_for_environment(&args, &environment),
+                log_sender,
+            )
+        }
+        result => result,
+    }
 }
 
-fn extract_uv_versions(text: &str) -> Vec<String> {
-    text.split_whitespace()
-        .map(|token| {
-            token.trim_matches(|ch: char| {
-                !ch.is_ascii_alphanumeric() && ch != '.' && ch != '-' && ch != '+'
-            })
-        })
-        .filter(|token| {
-            token.starts_with('v')
-                && token.len() > 1
-                && token[1..].chars().any(|ch| ch.is_ascii_digit())
-        })
-        .map(|token| token.trim_start_matches('v').to_owned())
-        .fold(Vec::new(), |mut versions, version| {
-            if !version.is_empty() && !versions.iter().any(|existing| existing == &version) {
-                versions.push(version);
-            }
-            versions
-        })
+fn valid_package_name(name: &str) -> bool {
+    name.starts_with(|c: char| c.is_ascii_alphanumeric())
+        && name.ends_with(|c: char| c.is_ascii_alphanumeric())
+        && name
+            .bytes()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'.' | b'_' | b'-'))
 }
 
 pub(super) fn apply_rustup_updates(
@@ -353,6 +257,8 @@ pub(super) fn apply_rustup_updates(
     selected_updates: &[PackageUpdate],
     log_sender: &Sender<String>,
 ) -> Result<(), UpdaterError> {
+    let path = super::common::resolved_tool("rustup")?;
+    verify_executable("rustup", &path, selected_updates)?;
     for args in rustup_update_commands(selected_updates)? {
         stream_checked("rustup", &args, log_sender)?;
     }
@@ -381,12 +287,17 @@ pub(super) fn check_rustup_updates() -> Result<Vec<PackageUpdate>, UpdaterError>
     if !system::command_available("rustup") {
         return Ok(Vec::new());
     }
-    check_with_parser(
+    let path = super::common::resolved_tool("rustup")?;
+    let mut updates = check_with_parser(
         "rustup",
         &["check".to_owned()],
         "rustup",
         parse_rustup_updates,
-    )
+    )?;
+    for update in &mut updates {
+        update.checked_executable = Some(path.clone());
+    }
+    Ok(updates)
 }
 
 pub(super) fn installed_rustup() -> bool {
@@ -396,7 +307,7 @@ pub(super) fn installed_rustup() -> bool {
 #[cfg(test)]
 mod tests {
     use super::{
-        PythonEnvironment, extract_uv_versions, rustup_update_commands, uv_pip_args_for_environment,
+        PythonEnvironment, rustup_update_commands, uv_pip_args_for_environment, valid_package_name,
     };
     use crate::model::PackageUpdate;
     use crate::updaters::parsers::parse_rustup_updates;
@@ -418,6 +329,7 @@ mod tests {
                 "requests",
                 "--python",
                 r"C:\Python With Spaces\python.exe",
+                "--no-python-downloads",
                 "--no-break-system-packages",
             ]
         );
@@ -439,6 +351,7 @@ mod tests {
                 "--format=json",
                 "--python",
                 "/opt/uv/bin/python",
+                "--no-python-downloads",
             ]
         );
     }
@@ -465,6 +378,7 @@ mod tests {
                     "requests",
                     "--python",
                     executable,
+                    "--no-python-downloads",
                     "--no-break-system-packages",
                 ]
             );
@@ -532,18 +446,12 @@ mod tests {
     }
 
     #[test]
-    fn extract_uv_versions_reads_update_dry_run_output() {
-        let text = "info: Checking for updates...\nsuccess: You're already on version v0.11.28 of uv (the latest version).";
-
-        let versions = extract_uv_versions(text);
-        assert_eq!(versions, vec!["0.11.28".to_owned()]);
-    }
-
-    #[test]
-    fn extract_uv_versions_keeps_distinct_versions_in_order() {
-        let text = "info: update available v0.11.27 -> v0.11.28";
-
-        let versions = extract_uv_versions(text);
-        assert_eq!(versions, vec!["0.11.27".to_owned(), "0.11.28".to_owned()]);
+    fn only_distribution_names_are_passed_to_pip_install() {
+        for name in ["pip", "backports.tarfile", "my_package-2"] {
+            assert!(valid_package_name(name));
+        }
+        for name in ["", "-r", "--user", "https://example.com", ".", "a b", "a\n"] {
+            assert!(!valid_package_name(name));
+        }
     }
 }

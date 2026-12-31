@@ -288,17 +288,14 @@ pub(super) fn parse_windows_update_items(text: &str) -> Result<Vec<PackageUpdate
 /// Разбирает таблицу `winget upgrade` по позициям локализованных заголовков.
 pub(super) fn parse_winget_updates(text: &str) -> Vec<PackageUpdate> {
     let mut lines = text.lines();
-    let Some(header) = lines.find(|line| winget_column_positions(line).is_some()) else {
-        return Vec::new();
-    };
-    let Some(columns) = winget_column_positions(header) else {
+    let Some(columns) = lines.find_map(winget_column_positions) else {
         return Vec::new();
     };
 
     lines
         .map(str::trim)
         .filter(|line| !line.is_empty())
-        .filter(|line| !line.starts_with('-') && !line.starts_with("----"))
+        .filter(|line| !line.starts_with('-'))
         .filter(|line| !line.to_ascii_lowercase().contains("upgrades available"))
         .filter_map(|line| {
             let name = slice_chars(line, columns.name, columns.id).trim();
@@ -404,12 +401,16 @@ struct WingetColumnPositions {
 
 fn winget_column_positions(header: &str) -> Option<WingetColumnPositions> {
     let name = find_column_start(header, &["Name", "Имя"])?;
-    let id = find_column_start(header, &["Id", "ИД"])?;
+    let id = find_column_start(header, &["Id", "ID", "ИД", "Ид", "Идентификатор"])?;
     let version = find_column_start(header, &["Version", "Версия"])?;
-    let available = find_column_start(header, &["Available", "Доступна"])?;
+    let available = find_column_start(header, &["Available", "Доступна", "Доступно", "Доступен"])?;
     let source = find_column_start(header, &["Source", "Источник"]);
 
-    (name < id && id < version && version < available).then_some(WingetColumnPositions {
+    if name >= id || id >= version || version >= available || source.is_some_and(|s| s <= available)
+    {
+        return None;
+    }
+    Some(WingetColumnPositions {
         name,
         id,
         version,
@@ -721,6 +722,30 @@ Python 3.12      Python.Python.3.12    3.12.0      3.12.4\n\
         assert_eq!(updates[0].current_version, "2.45.0");
         assert_eq!(updates[0].available_version, "2.46.0");
         assert_eq!(updates[1].name, "winget:Python 3.12 | Python.Python.3.12");
+    }
+
+    #[test]
+    fn winget_reads_localized_columns_and_rejects_malformed_headers() {
+        for (id, available) in [
+            ("ИД", "Доступно"),
+            ("Ид.", "Доступна"),
+            ("Идентификатор", "Доступен"),
+        ] {
+            let table = format!(
+                "{:<13}{:<18}{:<12}{:<12}Источник\n{:<13}{:<18}{:<12}{:<12}winget",
+                "Имя", id, "Версия", available, "Утилита uv", "astral-sh.uv", "0.13.0", "0.14.0"
+            );
+            let updates = parse_winget_updates(&table);
+            assert_eq!(updates.len(), 1);
+            assert_eq!(updates[0].name, "winget:Утилита uv | astral-sh.uv");
+            assert_eq!(updates[0].available_version, "0.14.0");
+        }
+        assert!(
+            parse_winget_updates(
+                "Name Id Source Version Available\nuv   astral-sh.uv 0.13.0 0.14.0"
+            )
+            .is_empty()
+        );
     }
 
     #[test]

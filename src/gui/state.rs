@@ -4,10 +4,11 @@
 //! выполняется в режиме best effort: отсутствующий или повреждённый файл даёт
 //! настройки по умолчанию, не блокируя запуск приложения.
 
+use super::Appearance;
 use crate::localization::Language;
 use crate::model::ModuleSnapshot;
 use serde::{Deserialize, Serialize};
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 use std::fs::{self, OpenOptions};
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -18,7 +19,9 @@ const GUI_STATE_FILE: &str = "gui_state.json";
 const LEGACY_GUI_STATE_FILE: &str = ".update_all_modules_gui_state.json";
 
 #[derive(Debug, Default, Serialize, Deserialize)]
+#[serde(default)]
 pub(super) struct GuiState {
+    pub(super) appearance: Appearance,
     pub(super) language: Option<Language>,
     pub(super) selected_modules: Option<Vec<String>>,
     pub(super) auto_yes: Option<bool>,
@@ -27,7 +30,7 @@ pub(super) struct GuiState {
     pub(super) selected_updates: BTreeMap<String, Vec<String>>,
 }
 
-fn gui_state_path() -> Option<PathBuf> {
+pub(super) fn gui_state_path() -> Option<PathBuf> {
     dirs::config_dir().map(|directory| directory.join(CONFIG_DIRECTORY).join(GUI_STATE_FILE))
 }
 
@@ -38,12 +41,12 @@ fn legacy_gui_state_path() -> Option<PathBuf> {
 }
 
 /// Загружает состояние либо возвращает [`GuiState::default`] при любой ошибке.
-pub(super) fn load_gui_state() -> GuiState {
-    let Some(path) = gui_state_path() else {
+pub(super) fn load_gui_state(path: Option<&Path>) -> GuiState {
+    let Some(path) = path else {
         return GuiState::default();
     };
 
-    let text = fs::read_to_string(&path).or_else(|_| {
+    let text = fs::read_to_string(path).or_else(|_| {
         legacy_gui_state_path()
             .ok_or_else(|| std::io::Error::from(std::io::ErrorKind::NotFound))
             .and_then(fs::read_to_string)
@@ -61,34 +64,16 @@ pub(super) fn load_gui_state() -> GuiState {
 ///
 /// Возвращает ошибку, если системный каталог конфигурации недоступен, состояние
 /// не удалось сериализовать или атомарно записать в файл.
-pub(super) fn save_gui_state(
-    language: Language,
-    selection: Option<&BTreeSet<String>>,
-    selected_updates: &BTreeMap<String, BTreeSet<String>>,
-    auto_yes: bool,
-    show_not_found: bool,
-    show_up_to_date: bool,
-) -> anyhow::Result<()> {
-    let path = gui_state_path().ok_or_else(|| {
+pub(super) fn save_gui_state(path: Option<&Path>, state: &GuiState) -> anyhow::Result<()> {
+    let path = path.ok_or_else(|| {
         anyhow::anyhow!(crate::tr!(
             crate::localization::current_language(),
             gui,
             error_config_directory
         ))
     })?;
-    let state = GuiState {
-        language: Some(language),
-        selected_modules: selection.map(|selection| selection.iter().cloned().collect()),
-        auto_yes: Some(auto_yes),
-        show_not_found: Some(show_not_found),
-        show_up_to_date: Some(show_up_to_date),
-        selected_updates: selected_updates
-            .iter()
-            .map(|(module, updates)| (module.clone(), updates.iter().cloned().collect()))
-            .collect(),
-    };
-    let text = serde_json::to_string_pretty(&state)?;
-    write_atomically(&path, text.as_bytes())?;
+    let text = serde_json::to_string_pretty(state)?;
+    write_atomically(path, text.as_bytes())?;
     Ok(())
 }
 

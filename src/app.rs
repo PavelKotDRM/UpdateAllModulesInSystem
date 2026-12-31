@@ -60,7 +60,7 @@ pub struct ModuleUpdateProgress {
 }
 
 /// Рендерит снимки модулей в UTF-8 таблицу для CLI.
-pub fn render_cli_table(modules: &[ModuleSnapshot]) -> String {
+pub fn render_cli_table(modules: &[ModuleSnapshot], verbose: bool) -> String {
     let language = crate::localization::current_language();
     let mut table = Table::new();
     table.load_style(UTF8_FULL);
@@ -83,6 +83,25 @@ pub fn render_cli_table(modules: &[ModuleSnapshot]) -> String {
             module.status_label(),
             if module.updates.is_empty() {
                 "-".to_owned()
+            } else if module.name == "windows-update" {
+                module
+                    .updates
+                    .iter()
+                    .map(|u| u.display_name())
+                    .collect::<Vec<_>>()
+                    .join("\n")
+            } else if verbose {
+                let mut lines = module.detail_lines();
+                if let Some(executable) = module.checked_executable() {
+                    lines.insert(0, executable.to_owned());
+                }
+                if !module.supports_package_selection {
+                    lines.insert(
+                        0,
+                        crate::tr!(language, app, full_update, packages = module.updates.len()),
+                    );
+                }
+                lines.join("\n")
             } else if !module.supports_package_selection {
                 crate::tr!(language, app, full_update, packages = module.updates.len())
             } else {
@@ -96,7 +115,14 @@ pub fn render_cli_table(modules: &[ModuleSnapshot]) -> String {
         ]);
     }
 
-    table.to_string()
+    let mut rendered = table.to_string();
+    for module in modules {
+        for notice in &module.notices {
+            rendered.push('\n');
+            rendered.push_str(&format_module_log(&module.name, notice.label()));
+        }
+    }
+    rendered
 }
 
 /// Формирует предупреждение, если обнаруженному менеджеру нужны повышенные
@@ -108,7 +134,7 @@ pub fn summarize_elevation_warning(modules: &[ModuleSnapshot]) -> Option<String>
 
     let needs_privileges = modules
         .iter()
-        .any(|module| module.requires_elevation && module.installed);
+        .any(|module| module.requires_elevation && module.selected_packages() > 0);
     if !needs_privileges {
         return None;
     }
@@ -165,9 +191,9 @@ pub fn run_updates_with_progress(
 /// Запускает обновление с возможностью кооперативно остановить очередь заданий.
 ///
 /// После [`UpdateCancellation::cancel`] задания, ещё не взятые рабочими потоками,
-/// получают фазу [`UpdatePhase::Cancelled`], а дочерние процессы выполняемых
-/// заданий завершаются принудительно. Результаты возвращаются в порядке
-/// исходного списка модулей.
+/// получают фазу [`UpdatePhase::Cancelled`]. Зарегистрированные дочерние процессы
+/// завершаются принудительно. Для начавшейся замены файлов Epic и MSI Node.js
+/// очередь ждёт выхода установщика. Результаты сохраняют порядок модулей.
 ///
 /// # Panics
 ///
@@ -327,7 +353,12 @@ fn selected_updates_for_module(module: &ModuleSnapshot) -> Vec<crate::model::Pac
 }
 
 fn should_run_update_in_parallel(module: &ModuleSnapshot) -> bool {
-    module.kind != ModuleKind::System
+    // pip может вызывать uv, npm и pnpm используют node. Системные менеджеры
+    // способны заменять эти программы, пока ими пользуется другой обновлятор.
+    module.kind == ModuleKind::Tool
+        && crate::updaters::native_title(&module.name).is_none()
+        && !(cfg!(windows) && module.name == "vscode-extensions")
+        && !matches!(module.name.as_str(), "msys2" | "node" | "npm" | "pnpm")
 }
 
 fn run_update_job(
@@ -370,8 +401,10 @@ fn run_update_job(
     });
 
     let outcome = with_update_cancellation(cancellation.clone(), || {
+        crate::updater::check_cancellation()?;
         updater
             .apply_updates(force_yes, &selected_updates, &module_log_tx)
+            .and_then(|()| crate::updater::check_cancellation())
             .and_then(|()| verify_selected_updates_applied(&*updater, &selected_updates))
     });
     drop(module_log_tx);
@@ -429,7 +462,9 @@ fn verify_selected_updates_applied(
 ) -> Result<(), UpdaterError> {
     // Некоторые winget-установщики (в частности Unity) устанавливают новую
     // версию успешно, но некоторое время оставляют старую запись в ARP.
-    if updater.name() == "winget" {
+    // У собственных обновляторов проверка версии входит в саму установку.
+    // Повторный сетевой запрос здесь проверял бы уже другой релиз.
+    if updater.name() == "winget" || crate::updaters::native_title(updater.name()).is_some() {
         return Ok(());
     }
 
@@ -597,6 +632,9 @@ fn skip_update_reason(
         return Some(crate::tr!(language, app, skip_not_installed));
     }
 
+    if matches!(module.status, crate::model::ModuleStatus::ManualCheck) {
+        return Some(crate::tr!(language, model, status_manual_check));
+    }
     if !module.status.has_updates() {
         return Some(crate::tr!(language, app, skip_no_updates));
     }
@@ -696,6 +734,28 @@ mod tests {
     }
 
     #[test]
+    fn shared_runtimes_and_their_package_managers_use_the_serial_queue() {
+        for (name, kind) in [
+            ("winget", ModuleKind::System),
+            ("pip", ModuleKind::Python),
+            ("uv", ModuleKind::Python),
+            ("node", ModuleKind::Tool),
+            ("npm", ModuleKind::Tool),
+            ("pnpm", ModuleKind::Tool),
+            ("msys2", ModuleKind::Tool),
+        ] {
+            assert!(!should_run_update_in_parallel(&ModuleSnapshot::new(
+                name, kind, false
+            )));
+        }
+        assert!(should_run_update_in_parallel(&ModuleSnapshot::new(
+            "rustup",
+            ModuleKind::Tool,
+            false
+        )));
+    }
+
+    #[test]
     fn scan_updater_sets_not_found_when_not_installed() {
         let updater = FakeUpdater {
             name: "fake",
@@ -732,6 +792,47 @@ mod tests {
         let snapshot = discovery::scan_updater(&with_updates, ModuleKind::Tool, false);
         assert!(matches!(snapshot.status, ModuleStatus::UpdatesAvailable(1)));
         assert_eq!(snapshot.updates.len(), 1);
+    }
+
+    #[test]
+    fn epic_legacy_offer_is_separate_from_winget_installations_and_counts() {
+        let mut winget = FakeUpdater {
+            name: "winget",
+            installed: true,
+            updates: vec![PackageUpdate::new(
+                "winget:Epic Games Launcher | EpicGames.EpicGamesLauncher",
+                "0.139.0",
+                "1.3.210.0",
+            )],
+            fail_message: None,
+        };
+        let manual = discovery::scan_updater(&winget, ModuleKind::System, true);
+        assert!(matches!(manual.status, ModuleStatus::ManualCheck));
+        assert!(!manual.can_update());
+        assert!(manual.updates.is_empty());
+        assert!(summarize_elevation_warning(std::slice::from_ref(&manual)).is_none());
+        assert!(render_cli_table(&[manual], false).contains("Settings → About"));
+
+        winget.updates.push(PackageUpdate::new(
+            "winget:Epic Online Services | EpicGames.EpicOnlineServices",
+            "5.7.0",
+            "5.8.0",
+        ));
+        let mixed = discovery::scan_updater(&winget, ModuleKind::System, true);
+        assert!(matches!(mixed.status, ModuleStatus::UpdatesAvailable(1)));
+        assert_eq!(mixed.notices.len(), 1);
+        assert_eq!(mixed.selected_packages(), 1);
+        assert_eq!(mixed.updates.len(), 1);
+        assert!(
+            mixed.updates[0]
+                .name
+                .ends_with("EpicGames.EpicOnlineServices")
+        );
+        crate::localization::with_language(crate::localization::Language::Russian, || {
+            let text = render_cli_table(&[mixed], true);
+            assert!(text.contains("Проверить сейчас"));
+            assert_eq!(text.matches("1.3.210.0").count(), 1);
+        });
     }
 
     #[test]

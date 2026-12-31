@@ -4,7 +4,7 @@ mod parsing;
 
 pub use parsing::heuristic_parse_updates;
 
-use crate::model::PackageUpdate;
+use crate::model::{ModuleNotice, PackageUpdate};
 use std::cell::RefCell;
 use std::collections::HashSet;
 use std::error::Error as StdError;
@@ -40,11 +40,16 @@ pub struct UpdateCancellation {
 }
 
 impl UpdateCancellation {
+    /// Сразу останавливает запуск новых команд, пока другой поток завершает активные.
+    pub(crate) fn request_cancel(&self) {
+        self.state.cancelled.store(true, Ordering::Release);
+    }
+
     /// Запрашивает остановку очереди и завершает зарегистрированные деревья процессов.
     ///
     /// Возвращает сообщения о процессах, которые не удалось завершить.
     pub fn cancel(&self) -> Vec<String> {
-        self.state.cancelled.store(true, Ordering::Release);
+        self.request_cancel();
         let process_ids = self
             .state
             .active_processes
@@ -164,6 +169,22 @@ pub(crate) fn is_update_cancelled() -> bool {
     })
 }
 
+/// Прерывает многошаговый адаптер перед запуском очередной команды или запроса.
+pub(crate) fn check_cancellation() -> Result<(), UpdaterError> {
+    if is_update_cancelled() {
+        Err(UpdaterError::Message(
+            crate::tr!(
+                crate::localization::current_language(),
+                app,
+                phase_cancelled
+            )
+            .to_owned(),
+        ))
+    } else {
+        Ok(())
+    }
+}
+
 #[cfg(target_os = "windows")]
 fn terminate_process_tree(process_id: u32) -> io::Result<()> {
     let mut command = Command::new("taskkill");
@@ -267,6 +288,18 @@ pub trait Updater: Send + Sync {
     /// Возвращает [`UpdaterError`], если вызов менеджера завершился неуспешно
     /// или вывод не удалось разобрать.
     fn check_updates(&self) -> Result<Vec<PackageUpdate>, UpdaterError>;
+
+    /// Дополняет снимок информацией, полученной во время той же проверки.
+    ///
+    /// # Errors
+    /// Возвращает ошибку проверки обновлений.
+    fn check_with_notices(
+        &self,
+        _notices: &mut Vec<ModuleNotice>,
+    ) -> Result<Vec<PackageUpdate>, UpdaterError> {
+        self.check_updates()
+    }
+
     /// Применяет обновления для выбранных пакетов.
     ///
     /// Пустой `selected_updates` означает использование стратегии обновлятора
@@ -285,6 +318,10 @@ pub trait Updater: Send + Sync {
 /// Типизированные ошибки взаимодействия с внешними менеджерами пакетов.
 #[derive(Debug)]
 pub enum UpdaterError {
+    /// Найденный в PATH ярлык не ведёт к установленной среде.
+    NotInstalled,
+    /// Программой управляет другой менеджер, если он известен.
+    ManagedExternally(Option<&'static str>),
     /// Процесс не удалось создать.
     SpawnError { program: String, source: io::Error },
     /// Не удалось прочитать вывод или дождаться завершения процесса.
@@ -307,6 +344,8 @@ impl Display for UpdaterError {
     fn fmt(&self, formatter: &mut Formatter<'_>) -> std::fmt::Result {
         let language = crate::localization::current_language();
         let message = match self {
+            Self::NotInstalled => crate::tr!(language, model, status_not_found).to_owned(),
+            Self::ManagedExternally(manager) => crate::model::managed_label(*manager),
             Self::SpawnError { program, source } => crate::tr!(
                 language,
                 updater,
@@ -351,7 +390,10 @@ impl StdError for UpdaterError {
             Self::SpawnError { source, .. } | Self::StreamError { source, .. } => Some(source),
             Self::JsonError(error) => Some(error),
             Self::HttpError(error) => Some(error),
-            Self::CommandFailed { .. } | Self::Message(_) => None,
+            Self::CommandFailed { .. }
+            | Self::Message(_)
+            | Self::NotInstalled
+            | Self::ManagedExternally(_) => None,
         }
     }
 }
@@ -442,8 +484,30 @@ pub fn command_exists(program: &str) -> bool {
 ///
 /// На Windows учитывает расширения из `PATHEXT`.
 pub fn find_command(program: &str) -> Option<String> {
-    let command_path = std::env::var_os("PATH")?;
-    let path_entries = std::env::split_paths(&command_path);
+    let path = std::path::Path::new(program);
+    if path.is_absolute() {
+        return is_executable_file(path).then(|| program.to_owned());
+    }
+    command_paths(program).next()
+}
+
+fn is_executable_file(path: &std::path::Path) -> bool {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        path.metadata()
+            .is_ok_and(|info| info.is_file() && info.permissions().mode() & 0o111 != 0)
+    }
+    #[cfg(not(unix))]
+    path.is_file()
+}
+
+/// Возвращает кандидатов в порядке PATH, в том числе за нерабочим ярлыком.
+pub(crate) fn command_paths(program: &str) -> impl Iterator<Item = String> + '_ {
+    let command_path = std::env::var_os("PATH").unwrap_or_default();
+    let path_entries: Vec<_> = std::env::split_paths(&command_path)
+        .filter(|entry| !entry.as_os_str().is_empty())
+        .collect();
 
     #[cfg(target_os = "windows")]
     let extensions: Vec<String> = std::env::var_os("PATHEXT")
@@ -453,28 +517,28 @@ pub fn find_command(program: &str) -> Option<String> {
                 .split(';')
                 .map(|ext| ext.trim().to_ascii_lowercase())
                 .filter(|ext| !ext.is_empty())
-                .collect()
+                .collect::<Vec<_>>()
         })
+        .filter(|extensions| !extensions.is_empty())
         .unwrap_or_else(|| vec![".exe".to_owned(), ".cmd".to_owned(), ".bat".to_owned()]);
 
     #[cfg(not(target_os = "windows"))]
     let extensions: Vec<String> = vec![String::new()];
 
-    for entry in path_entries {
-        for extension in &extensions {
-            let candidate = if extension.is_empty() {
-                entry.join(program)
-            } else {
-                entry.join(format!("{program}{extension}"))
-            };
-
-            if candidate.is_file() {
-                return Some(candidate.to_string_lossy().into_owned());
-            }
-        }
-    }
-
-    None
+    let names = extensions
+        .into_iter()
+        .map(|ext| format!("{program}{ext}"))
+        .collect::<Vec<_>>();
+    path_entries
+        .into_iter()
+        .flat_map(move |directory| {
+            names
+                .iter()
+                .map(|name| directory.join(name))
+                .collect::<Vec<_>>()
+        })
+        .filter(|candidate| is_executable_file(candidate))
+        .map(|candidate| candidate.to_string_lossy().into_owned())
 }
 
 /// Выполняет команду и полностью захватывает вывод потоков.
@@ -487,16 +551,22 @@ pub fn find_command(program: &str) -> Option<String> {
 /// Возвращает [`UpdaterError`], если процесс не удалось запустить или дождаться
 /// его завершения.
 pub fn capture_command(program: &str, args: &[String]) -> Result<CommandOutput, UpdaterError> {
+    capture_configured(program, args, |_| {})
+}
+
+/// Настраивает окружение только дочернего процесса, не меняя окружение других потоков.
+pub(crate) fn capture_configured(
+    program: &str,
+    args: &[String],
+    configure: impl FnOnce(&mut Command),
+) -> Result<CommandOutput, UpdaterError> {
+    check_cancellation()?;
     if let Some(executor) = command_executor() {
         return executor.capture(program, args);
     }
-
-    capture_system_command(program, args)
-}
-
-fn capture_system_command(program: &str, args: &[String]) -> Result<CommandOutput, UpdaterError> {
     let executable = find_command(program).unwrap_or_else(|| program.to_owned());
     let mut command = Command::new(executable);
+    configure(&mut command);
     command
         .args(args)
         .stdout(Stdio::piped())
@@ -536,30 +606,98 @@ pub fn stream_command(
     args: &[String],
     log_sender: &Sender<String>,
 ) -> Result<CommandOutput, UpdaterError> {
+    stream_configured(program, args, log_sender, |_| {})
+}
+
+/// Вариант потокового запуска с настройками только для дочерней команды.
+pub(crate) fn stream_configured(
+    program: &str,
+    args: &[String],
+    log_sender: &Sender<String>,
+    configure: impl FnOnce(&mut Command),
+) -> Result<CommandOutput, UpdaterError> {
+    run_stream(
+        program,
+        args,
+        log_sender,
+        configure,
+        CancelAction::Terminate,
+    )
+}
+
+/// Прерывать замену файлов в установленном приложении небезопасно. Проверяем
+/// отмену до запуска, затем ждём завершения инсталлятора и останавливаем очередь.
+pub(crate) fn stream_installer(
+    program: &str,
+    args: &[String],
+    log_sender: &Sender<String>,
+    working_directory: &std::path::Path,
+) -> Result<CommandOutput, UpdaterError> {
+    stream_installer_configured(program, args, log_sender, |cmd| {
+        cmd.current_dir(working_directory);
+    })
+}
+
+/// Сохраняет тот же режим отмены при настройке переменных дочернего процесса.
+pub(crate) fn stream_installer_configured(
+    program: &str,
+    args: &[String],
+    log_sender: &Sender<String>,
+    configure: impl FnOnce(&mut Command),
+) -> Result<CommandOutput, UpdaterError> {
+    run_stream(
+        program,
+        args,
+        log_sender,
+        configure,
+        CancelAction::WaitForInstaller,
+    )
+}
+
+enum CancelAction {
+    Terminate,
+    WaitForInstaller,
+}
+
+fn run_stream(
+    program: &str,
+    args: &[String],
+    log_sender: &Sender<String>,
+    configure: impl FnOnce(&mut Command),
+    on_cancel: CancelAction,
+) -> Result<CommandOutput, UpdaterError> {
+    check_cancellation()?;
     if let Some(executor) = command_executor() {
         return executor.stream(program, args, log_sender);
     }
 
-    stream_system_command(program, args, log_sender)
-}
-
-fn stream_system_command(
-    program: &str,
-    args: &[String],
-    log_sender: &Sender<String>,
-) -> Result<CommandOutput, UpdaterError> {
     let executable = find_command(program).unwrap_or_else(|| program.to_owned());
     let mut command = Command::new(executable);
+    configure(&mut command);
     command
         .args(args)
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
     configure_process_group(&mut command);
+    check_cancellation()?;
     let mut child = command.spawn().map_err(|source| UpdaterError::SpawnError {
         program: program.to_owned(),
         source,
     })?;
-    let _registration = register_active_process(child.id());
+    let _registration = match on_cancel {
+        CancelAction::Terminate => register_active_process(child.id()),
+        CancelAction::WaitForInstaller => {
+            let _ = log_sender.send(
+                crate::tr!(
+                    crate::localization::current_language(),
+                    updater,
+                    installer_in_progress
+                )
+                .to_owned(),
+            );
+            None
+        }
+    };
 
     let stdout = child.stdout.take().ok_or_else(|| {
         UpdaterError::Message(crate::tr!(
@@ -785,6 +923,29 @@ mod tests {
     }
 
     #[test]
+    fn cancellation_blocks_new_processes_before_spawn() {
+        let token = UpdateCancellation::default();
+        token.request_cancel();
+        let calls = Arc::new(Mutex::new(Vec::new()));
+        let executor = FakeCommandExecutor {
+            calls: Arc::clone(&calls),
+            output: CommandOutput {
+                success: true,
+                exit_code: Some(0),
+                stdout: String::new(),
+                stderr: String::new(),
+            },
+        };
+        with_update_cancellation(token, || {
+            with_command_executor(Arc::new(executor), || {
+                assert!(capture_command("python", &[]).is_err());
+                assert!(stream_command("uv", &[], &std::sync::mpsc::channel().0).is_err());
+            })
+        });
+        assert!(calls.lock().unwrap().is_empty());
+    }
+
+    #[test]
     fn decode_bytes_reads_utf8_text() {
         let bytes = "Привет".as_bytes();
         assert_eq!(decode_bytes(bytes), "Привет");
@@ -837,6 +998,42 @@ bar 2.0 3.0\n\
         assert_eq!(updates.len(), 1);
         assert_eq!(updates[0].current_version, "6.8.1-1");
         assert_eq!(updates[0].available_version, "6.8.2-1");
+    }
+
+    #[cfg(any(unix, target_os = "windows"))]
+    #[test]
+    fn cancellation_allows_started_installer_to_finish_then_blocks_next_command() {
+        let token = UpdateCancellation::default();
+        let worker = token.clone();
+        let (log, receiver) = std::sync::mpsc::channel();
+        let handle = thread::spawn(move || {
+            let directory = tempfile::tempdir().unwrap();
+            #[cfg(windows)]
+            let (program, args) = (
+                "powershell",
+                vec![
+                    "-NoProfile".to_owned(),
+                    "-NonInteractive".to_owned(),
+                    "-Command".to_owned(),
+                    "Start-Sleep -Milliseconds 150; Write-Output complete".to_owned(),
+                ],
+            );
+            #[cfg(unix)]
+            let (program, args) = (
+                "sh",
+                vec!["-c".to_owned(), "sleep 0.15; printf complete".to_owned()],
+            );
+            with_update_cancellation(worker, || {
+                stream_installer(program, &args, &log, directory.path())
+            })
+        });
+        receiver.recv_timeout(Duration::from_secs(5)).unwrap();
+        assert!(token.state.active_processes.lock().unwrap().is_empty());
+        assert!(token.cancel().is_empty());
+        let output = handle.join().unwrap().unwrap();
+        assert!(output.success);
+        assert_eq!(output.stdout.trim(), "complete");
+        with_update_cancellation(token, || assert!(check_cancellation().is_err()));
     }
 
     #[cfg(any(unix, target_os = "windows"))]

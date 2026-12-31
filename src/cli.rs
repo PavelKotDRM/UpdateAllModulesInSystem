@@ -12,6 +12,10 @@ const AFTER_HELP: &str = "MODES:
 EXAMPLES:
     update_all_modules --check
     update_all_modules --check --skip-system
+    update_all_modules --check --only pip --only uv --verbose
+    update_all_modules --check --only epic-games-launcher
+    update_all_modules --check --only apps --only winget
+    update_all_modules --check --only winget --only git-for-windows --only vscode
     update_all_modules --check --only vscode-extensions
     update_all_modules --check --only node --only npm --only pnpm
     update_all_modules --yes --verbose
@@ -21,8 +25,11 @@ MODULE NAMES:
                          pacman, apk, xbps, emerge, flatpak, snap, pkcon, brew
     Python: pip, uv
     Tools: rustup, node, npm, pnpm, msys2, vscode-extensions,
-                             vscode-insiders-extensions, vscodium-extensions,
-                             cursor-extensions, windsurf-extensions, positron-extensions";
+           vscode-insiders-extensions, vscodium-extensions, cursor-extensions,
+           windsurf-extensions, positron-extensions
+    Windows apps (--only apps): epic-games-launcher, git-for-windows, vscode,
+           visual-studio, telegram-desktop, vlc, wireshark, bruno, bitwarden,
+           wsl, docker-desktop";
 
 #[derive(Debug, Clone, Parser)]
 #[command(
@@ -64,7 +71,7 @@ pub struct Cli {
     #[arg(long, hide = true)]
     pub elevation_state_file: Option<PathBuf>,
 
-    /// Print detailed CLI logs.
+    /// Show installed and available versions and stream detailed update logs.
     #[arg(short = 'v', long = "verbose", help_heading = "EXECUTION MODE")]
     pub verbose: bool,
 
@@ -76,11 +83,11 @@ pub struct Cli {
     #[arg(long = "skip-pip", help_heading = "MODULE FILTERS")]
     pub skip_python: bool,
 
-    /// Skip development tools.
+    /// Skip development tools and native application updaters.
     #[arg(long = "skip-tools", help_heading = "MODULE FILTERS")]
     pub skip_tools: bool,
 
-    /// Include only development tools.
+    /// Include only development tools and native application updaters.
     #[arg(
         long = "only-tools",
         conflicts_with = "skip_tools",
@@ -88,7 +95,7 @@ pub struct Cli {
     )]
     pub only_tools: bool,
 
-    /// Limit processing to the specified module names.
+    /// Limit processing to the specified module names or the apps group.
     #[arg(long = "only", value_name = "NAME", help_heading = "MODULE FILTERS")]
     pub only: Vec<String>,
 }

@@ -23,7 +23,7 @@ jobs:
         run: cargo install --locked cargo-audit
 
       - name: Audit Rust dependencies
-        run: cargo audit
+        run: cargo audit --deny unmaintained
 
   quality:
     name: Formatting, Clippy, and docs
@@ -88,6 +88,8 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y \
+            at-spi2-core \
+            dbus-x11 \
             libasound2-dev \
             libgl1-mesa-dev \
             libudev-dev \
@@ -97,7 +99,12 @@ jobs:
             libxfixes-dev \
             libxi-dev \
             libxkbcommon-dev \
-            libxrandr-dev
+            libxrandr-dev \
+            mesa-vulkan-drivers \
+            python3-dbus \
+            python3-pyatspi \
+            xauth \
+            xvfb
 
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@stable
@@ -112,3 +119,7 @@ jobs:
 
       - name: Build release binary
         run: cargo build --release --locked --target ${{ matrix.target }}
+
+      - name: Check Linux screen reader navigation
+        if: runner.os == 'Linux'
+        run: /usr/bin/python3 tests/linux_atspi.py target/${{ matrix.target }}/release/update_all_modules

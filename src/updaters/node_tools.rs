@@ -2,14 +2,13 @@
 
 use crate::model::PackageUpdate;
 use crate::system;
-use crate::updater::{CommandOutput, UpdaterError, capture_command, find_command, stream_command};
+use crate::updater::{CommandOutput, UpdaterError, capture_command, find_command};
 use crate::updaters::common::{ensure_success, stream_checked};
-use crate::updaters::http_client::http_client;
-#[cfg(unix)]
+use crate::updaters::http_client::{http_client, installer_client};
+use crate::updaters::installer;
 use semver::Version;
 use serde_json::Value;
-use std::fs::{self, File};
-use std::io;
+use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::Sender;
 
@@ -153,8 +152,18 @@ pub(super) fn node_installed() -> bool {
 }
 
 pub(super) fn node_check_updates() -> Result<Vec<PackageUpdate>, UpdaterError> {
+    let path = super::common::resolved_tool("node")?;
+    // В поставке Codex есть собственный Node.js. Обновлять его системным
+    // MSI нельзя, даже если на компьютере есть отдельная установка Node.
+    if path
+        .to_ascii_lowercase()
+        .contains(r"\windowsapps\openai.codex")
+    {
+        return Err(UpdaterError::ManagedExternally(Some("Codex")));
+    }
     let current = current_node_version()?;
 
+    crate::updater::check_cancellation()?;
     let response = http_client()?
         .get(NODE_RELEASE_INDEX_URL)
         .send()?
@@ -178,10 +187,12 @@ pub(super) fn node_check_updates() -> Result<Vec<PackageUpdate>, UpdaterError> {
         )
     })?;
 
-    if current == latest {
+    if !newer_version(&current, &latest) {
         Ok(Vec::new())
     } else {
-        Ok(vec![PackageUpdate::new("node", current, latest)])
+        let mut update = PackageUpdate::new("node", current, latest);
+        update.checked_executable = Some(path);
+        Ok(vec![update])
     }
 }
 
@@ -247,11 +258,20 @@ fn current_node_version() -> Result<String, UpdaterError> {
 
 fn latest_node_version(releases: &Value) -> Option<String> {
     releases
-        .as_array()
-        .and_then(|items| items.first())
-        .and_then(|release| release.get("version"))
-        .and_then(Value::as_str)
-        .and_then(version_from_output)
+        .as_array()?
+        .iter()
+        .filter_map(|release| release.get("version")?.as_str())
+        .filter_map(|version| Version::parse(version.trim_start_matches('v')).ok())
+        .filter(|version| version.pre.is_empty() && version.build.is_empty())
+        .max()
+        .map(|version| version.to_string())
+}
+
+fn newer_version(current: &str, available: &str) -> bool {
+    match (Version::parse(current), Version::parse(available)) {
+        (Ok(current), Ok(available)) => available.cmp_precedence(&current).is_gt(),
+        _ => false,
+    }
 }
 
 pub(super) fn node_apply_updates(
@@ -272,6 +292,19 @@ pub(super) fn node_apply_updates(
         return Ok(());
     };
 
+    // WinGet или Homebrew могли уже установить Node в этой же очереди.
+    super::common::verify_executable("node", &super::common::resolved_tool("node")?, &updates)?;
+    if !newer_version(&current_node_version()?, &update.available_version) {
+        let _ = log_sender.send(
+            crate::tr!(
+                crate::localization::current_language(),
+                updater,
+                node_updates_not_found
+            )
+            .to_owned(),
+        );
+        return Ok(());
+    }
     let method = detect_node_install_method();
     let _ = log_sender.send(crate::tr!(
         crate::localization::current_language(),
@@ -403,7 +436,7 @@ fn apply_nvm_update(version: &str, log_sender: &Sender<String>) -> Result<(), Up
 
     for command_args in [vec!["install", version], vec!["alias", "default", version]] {
         let (bash, args) = nvm_shell_command(&script, &command_args)?;
-        let output = stream_command(&bash, &args, log_sender)?;
+        let output = crate::updater::stream_command(&bash, &args, log_sender)?;
         ensure_success("nvm", &output)?;
     }
     Ok(())
@@ -495,11 +528,13 @@ fn windows_node_msi_registered() -> bool {
     })
 }
 
-fn is_official_windows_node_path(path: &str) -> bool {
+pub(super) fn is_official_windows_node_path(path: &str) -> bool {
     let normalized = path.replace('/', "\\").to_ascii_lowercase();
-    normalized.ends_with(r"\nodejs\node.exe")
-        && (normalized.contains(r"\program files\")
-            || normalized.contains(r"\program files (x86)\"))
+    let absolute = normalized.strip_prefix(r"\\?\").unwrap_or(&normalized);
+    matches!(
+        absolute.get(1..),
+        Some(r":\program files\nodejs\node.exe" | r":\program files (x86)\nodejs\node.exe")
+    )
 }
 
 fn node_install_method_label(method: NodeInstallMethod) -> &'static str {
@@ -527,30 +562,47 @@ fn install_official_node_msi(
         ))
     })?;
     let url = node_msi_url(version, architecture);
-    let path = std::env::temp_dir().join(format!("node-v{version}-{architecture}.msi"));
+    let expected = fetch_node_checksum(version, architecture)?;
     let _ = log_sender.send(crate::tr!(
         crate::localization::current_language(),
         updater,
         node_downloading_installer,
         url = url
     ));
-    download_file(&url, &path)?;
+    let msi = installer::download(&url, "node.msi", log_sender)?;
+    let _ = log_sender.send(
+        crate::tr!(
+            crate::localization::current_language(),
+            updater,
+            node_verify
+        )
+        .to_owned(),
+    );
+    verify_node_msi(&msi.path, &expected)?;
+    let msiexec = installer::system_directory()?.join("msiexec.exe");
 
     let args = vec![
         "/i".to_owned(),
-        path.to_string_lossy().into_owned(),
+        msi.path
+            .to_str()
+            .ok_or_else(node_integrity_error)?
+            .to_owned(),
         "/passive".to_owned(),
         "/norestart".to_owned(),
     ];
-    let result = stream_command("msiexec", &args, log_sender).and_then(|output| {
+    crate::updater::stream_installer(
+        msiexec.to_str().ok_or_else(node_integrity_error)?,
+        &args,
+        log_sender,
+        msi.path.parent().ok_or_else(node_integrity_error)?,
+    )
+    .and_then(|output| {
         if output.success || output.exit_code == Some(3010) {
             Ok(())
         } else {
             ensure_success("msiexec", &output)
         }
-    });
-    let _ = fs::remove_file(path);
-    result
+    })
 }
 
 fn node_msi_architecture() -> Option<&'static str> {
@@ -566,26 +618,69 @@ fn node_msi_url(version: &str, architecture: &str) -> String {
     format!("https://nodejs.org/dist/v{version}/node-v{version}-{architecture}.msi")
 }
 
-fn download_file(url: &str, path: &Path) -> Result<(), UpdaterError> {
-    let mut response = http_client()?.get(url).send()?.error_for_status()?;
-    let mut file = File::create(path).map_err(|error| {
-        UpdaterError::Message(crate::tr!(
+fn node_integrity_error() -> UpdaterError {
+    UpdaterError::Message(
+        crate::tr!(
             crate::localization::current_language(),
             updater,
-            node_create_file_failed,
-            path = path.display(),
-            error = error
-        ))
-    })?;
-    io::copy(&mut response, &mut file).map_err(|error| {
-        UpdaterError::Message(crate::tr!(
-            crate::localization::current_language(),
-            updater,
-            node_save_file_failed,
-            path = path.display(),
-            error = error
-        ))
-    })?;
+            node_integrity
+        )
+        .to_owned(),
+    )
+}
+
+fn node_checksum<'a>(manifest: &'a str, filename: &str) -> Result<&'a str, UpdaterError> {
+    super::installer::checksum(manifest, filename).ok_or_else(node_integrity_error)
+}
+
+fn fetch_node_checksum(version: &str, architecture: &str) -> Result<String, UpdaterError> {
+    const LIMIT: u64 = 256 * 1024;
+    let version = Version::parse(version).map_err(|_| node_integrity_error())?;
+    if !version.pre.is_empty() || !version.build.is_empty() {
+        return Err(node_integrity_error());
+    }
+    let response = installer_client()?
+        .get(format!("https://nodejs.org/dist/v{version}/SHASUMS256.txt"))
+        .send()?
+        .error_for_status()?;
+    if response.status() != reqwest::StatusCode::OK {
+        return Err(node_integrity_error());
+    }
+    let mut manifest = String::new();
+    if response
+        .take(LIMIT + 1)
+        .read_to_string(&mut manifest)
+        .map_err(|_| node_integrity_error())? as u64
+        > LIMIT
+    {
+        return Err(node_integrity_error());
+    }
+    let filename = format!("node-v{version}-{architecture}.msi");
+    node_checksum(&manifest, &filename).map(str::to_owned)
+}
+
+#[derive(serde::Deserialize)]
+struct MsiInfo {
+    trusted: bool,
+    sha256: String,
+}
+
+fn verify_node_msi(path: &Path, expected: &str) -> Result<(), UpdaterError> {
+    let info: MsiInfo = installer::windows_file_info(
+        path,
+        r#"
+$ErrorActionPreference = 'Stop'
+$sig = Get-AuthenticodeSignature -LiteralPath $env:UAM_FILE
+[pscustomobject]@{
+    trusted = $sig.Status -eq 'Valid' -and $sig.SignatureType -eq 'Authenticode' -and
+        $sig.SignerCertificate.GetNameInfo('SimpleName',$false) -eq 'OpenJS Foundation'
+    sha256 = (Get-FileHash -LiteralPath $env:UAM_FILE -Algorithm SHA256).Hash
+} | ConvertTo-Json -Compress
+"#,
+    )?;
+    if !info.trusted || !info.sha256.eq_ignore_ascii_case(expected) {
+        return Err(node_integrity_error());
+    }
     Ok(())
 }
 
@@ -635,7 +730,7 @@ fn check_cli_version(
         ))
     })?;
 
-    Ok((current != latest)
+    Ok(newer_version(&current, &latest)
         .then(|| PackageUpdate::new(program, current, latest).with_scope(SELF_UPDATE_SCOPE))
         .into_iter()
         .collect())
@@ -661,6 +756,8 @@ fn parse_outdated_packages(
     if updates.is_empty() && !output.success {
         ensure_success(manager, output)?;
     }
+    // npm outdated может вернуть код 1 и когда локальная версия новее latest.
+    updates.retain(|entry| newer_version(&entry.current_version, &entry.available_version));
     Ok(updates)
 }
 
@@ -713,7 +810,9 @@ fn version_from_output(text: &str) -> Option<String> {
         Ok(Value::Bool(_)) | Ok(Value::Number(_)) | Err(_) => trimmed.to_owned(),
     };
     let version = value.trim().trim_start_matches('v');
-    (!version.is_empty()).then(|| version.to_owned())
+    Version::parse(version)
+        .ok()
+        .map(|version| version.to_string())
 }
 
 #[cfg(test)]
@@ -832,6 +931,24 @@ mod tests {
     }
 
     #[test]
+    fn node_and_global_packages_never_offer_downgrades() {
+        let index = serde_json::json!([
+            {"version": "v26.1.0"}, {"version": "v25.10.2"},
+            {"version": "v26.2.0"}, {"version": "v27.0.0-rc.1"}, {"version": "unavailable"},
+        ]);
+        assert_eq!(latest_node_version(&index).as_deref(), Some("26.2.0"));
+        assert!(!newer_version("12.0.0", "11.9.9"));
+        assert!(!newer_version("12.0.0", "12.0.0+build"));
+        assert!(newer_version("12.0.0-rc.1", "12.0.0"));
+        let output = command_output(
+            r#"{"example":{"current":"12.0.0","latest":"11.9.9"}}"#,
+            false,
+        );
+        assert!(parse_outdated_packages("npm", &output).unwrap().is_empty());
+        assert_eq!(version_from_output("unavailable"), None);
+    }
+
+    #[test]
     fn reads_latest_version_from_official_node_index() {
         let releases = parse_node_release_index(
             br#"[{"version":"v26.5.0","lts":false},{"version":"v26.4.0","lts":false}]"#,
@@ -863,6 +980,57 @@ mod tests {
                     .to_string()
             });
         assert!(english_error.contains("Check your connection or proxy"));
+    }
+
+    #[test]
+    fn node_checksum_accepts_only_one_matching_msi() {
+        let name = "node-v26.5.0-x64.msi";
+        let hash = "ab".repeat(32);
+        let valid = format!("{hash}  {name}\r\n");
+        let unrelated = format!("{}  node-v26.5.0-arm64.msi\n", "c".repeat(64));
+        assert_eq!(
+            node_checksum(&format!("{unrelated}{valid}"), name).unwrap(),
+            hash
+        );
+        for invalid in [
+            format!("{valid}{valid}"),
+            unrelated,
+            format!("{hash} {name}.asc"),
+            format!("{hash} {name} extra"),
+            format!("{} {name}", "0".repeat(63)),
+            format!("{} {name}", "g".repeat(64)),
+        ] {
+            assert!(node_checksum(&invalid, name).is_err());
+        }
+        for bad in ["../latest", "26.0.0-rc.1", "26.0.0+build"] {
+            assert!(fetch_node_checksum(bad, "x64").is_err());
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    #[ignore = "Downloads the official Windows MSI and verifies it without running it"]
+    fn live_signed_download_node() {
+        let index = installer_client()
+            .unwrap()
+            .get(NODE_RELEASE_INDEX_URL)
+            .send()
+            .unwrap()
+            .error_for_status()
+            .unwrap()
+            .json::<Value>()
+            .unwrap();
+        let version = latest_node_version(&index).unwrap();
+        let architecture = node_msi_architecture().unwrap();
+        let expected = fetch_node_checksum(&version, architecture).unwrap();
+        let url = node_msi_url(&version, architecture);
+        let msi = installer::download(&url, "node.msi", &std::sync::mpsc::channel().0).unwrap();
+        verify_node_msi(&msi.path, &expected).unwrap();
+        assert!(verify_node_msi(&msi.path, &"0".repeat(64)).is_err());
+        eprintln!(
+            "Verified {version} ({} bytes)",
+            msi.path.metadata().unwrap().len()
+        );
     }
 
     #[test]

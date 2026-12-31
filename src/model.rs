@@ -24,6 +24,9 @@ pub struct PackageUpdate {
     pub scope: Option<String>,
     /// Признак, выбран ли пакет пользователем для обновления.
     pub selected: bool,
+    /// Путь к исполняемому файлу при проверке. После повышения прав нужен новый поиск.
+    #[serde(skip)]
+    pub checked_executable: Option<String>,
 }
 
 impl PackageUpdate {
@@ -39,7 +42,18 @@ impl PackageUpdate {
             available_version: available_version.into(),
             scope: None,
             selected: true,
+            checked_executable: None,
         }
+    }
+
+    fn checked_path(&self) -> Option<&str> {
+        let path = self.checked_executable.as_deref()?;
+        #[cfg(target_os = "windows")]
+        let path = path
+            .strip_prefix(r"\\?\")
+            .filter(|p| !p.starts_with(r"UNC\"))
+            .unwrap_or(path);
+        Some(path)
     }
 
     /// Добавляет область установки к записи обновления.
@@ -92,6 +106,10 @@ pub enum ModuleStatus {
     NotFound,
     /// Обновления отсутствуют.
     UpToDate,
+    /// Обновления доступны только через исходный менеджер пакетов.
+    ManagedExternally(Option<String>),
+    /// Автоматических обновлений нет, один или несколько пакетов требуют ручной проверки.
+    ManualCheck,
     /// Доступно указанное число обновлений.
     UpdatesAvailable(usize),
     /// Ошибка при проверке или выполнении операции.
@@ -105,6 +123,8 @@ impl ModuleStatus {
         match self {
             Self::NotFound => crate::tr!(language, model, status_not_found).to_owned(),
             Self::UpToDate => crate::tr!(language, model, status_up_to_date).to_owned(),
+            Self::ManagedExternally(manager) => managed_label(manager.as_deref()),
+            Self::ManualCheck => crate::tr!(language, model, status_manual_check).to_owned(),
             Self::UpdatesAvailable(count) => {
                 crate::tr!(language, model, status_updates_available, count = count)
             }
@@ -115,6 +135,166 @@ impl ModuleStatus {
     /// Проверяет, содержит ли состояние доступные обновления.
     pub fn has_updates(&self) -> bool {
         matches!(self, Self::UpdatesAvailable(_))
+    }
+}
+
+pub(crate) fn managed_label(manager: Option<&str>) -> String {
+    let language = crate::localization::current_language();
+    match manager {
+        Some(manager) => crate::tr!(language, model, managed_by, manager = manager),
+        None => crate::tr!(language, model, managed_externally).to_owned(),
+    }
+}
+
+/// Пояснение к результату проверки. Не участвует в подсчёте пакетов.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub enum ModuleNotice {
+    /// Выпуск, проверенный по официальному каналу разработчика.
+    NativeApplication {
+        /// Название с учётом редакции, если вариантов несколько.
+        product: String,
+        /// Точный идентификатор этой редакции в WinGet.
+        winget_id: String,
+        /// Версия проверенной установленной программы.
+        current: String,
+        /// Подтверждённое обновление того же канала.
+        available: Option<String>,
+        /// Обнаружены процессы, которые нельзя прерывать.
+        busy: bool,
+    },
+    /// Повторяющиеся строки исключены из списка WinGet.
+    WingetDelegated {
+        /// Названия проверенных приложений.
+        applications: Vec<String>,
+    },
+    /// Проверка подписанного пользовательского лаунчера через сервер Epic Games.
+    EpicLauncherNative {
+        /// Версия подписанного исполняемого файла.
+        current: String,
+        /// Более новая версия той же ветки, если найдена.
+        available: Option<String>,
+        /// Был ли запущен лаунчер во время проверки.
+        running: bool,
+    },
+    /// WinGet сопоставил новый Epic Games Launcher со старой веткой Legacy.
+    EpicLauncherLegacy {
+        /// Установленная версия лаунчера.
+        current: String,
+        /// Версия Legacy из каталога WinGet.
+        legacy: String,
+    },
+}
+
+/// Одно и то же действие для карточки, подтверждения, CLI и повторной проверки.
+pub(crate) fn busy_application(winget_id: &str, product: &str) -> String {
+    let language = crate::localization::current_language();
+    match winget_id {
+        "Microsoft.WSL" => crate::tr!(language, updater, native_wsl_active).to_owned(),
+        "Git.Git" => crate::tr!(language, updater, native_git_active).to_owned(),
+        "Telegram.TelegramDesktop" => {
+            crate::tr!(language, updater, native_telegram_active).to_owned()
+        }
+        "WiresharkFoundation.Wireshark" => {
+            crate::tr!(language, updater, native_wireshark_active).to_owned()
+        }
+        _ => crate::tr!(language, updater, native_close, app = product),
+    }
+}
+
+impl ModuleNotice {
+    /// Подсказка перед установкой выбранного приложения.
+    pub(crate) fn installation_hint(&self) -> Option<String> {
+        let Self::NativeApplication {
+            product,
+            winget_id,
+            available: Some(_),
+            busy,
+            ..
+        } = self
+        else {
+            return None;
+        };
+        let language = crate::localization::current_language();
+        match winget_id.as_str() {
+            "Docker.DockerDesktop" => {
+                Some(crate::tr!(language, updater, native_docker_restart).to_owned())
+            }
+            _ if *busy => Some(busy_application(winget_id, product)),
+            _ => None,
+        }
+    }
+
+    /// Переводит пояснение при выводе, в том числе после смены языка GUI.
+    pub fn label(&self) -> String {
+        let language = crate::localization::current_language();
+        match self {
+            Self::NativeApplication {
+                product,
+                current,
+                available,
+                ..
+            } => {
+                let Some(available) = available else {
+                    return crate::tr!(
+                        language,
+                        updater,
+                        native_current,
+                        app = product,
+                        version = current
+                    );
+                };
+                let mut text = crate::tr!(
+                    language,
+                    updater,
+                    native_available,
+                    app = product,
+                    current = current,
+                    available = available
+                );
+                if let Some(hint) = self.installation_hint() {
+                    text.push_str(". ");
+                    text.push_str(&hint);
+                }
+                text
+            }
+            Self::WingetDelegated { applications } => {
+                crate::tr!(
+                    language,
+                    updater,
+                    winget_delegated,
+                    apps = applications.join(", ")
+                )
+            }
+            Self::EpicLauncherNative {
+                current,
+                available,
+                running,
+            } => {
+                if let Some(available) = available {
+                    let mut label = crate::tr!(
+                        language,
+                        updater,
+                        epic_native_update,
+                        current = current,
+                        available = available
+                    );
+                    if *running {
+                        label.push(' ');
+                        label.push_str(crate::tr!(language, updater, epic_running));
+                    }
+                    label
+                } else {
+                    crate::tr!(language, updater, epic_native_current, current = current)
+                }
+            }
+            Self::EpicLauncherLegacy { current, legacy } => crate::tr!(
+                crate::localization::current_language(),
+                updater,
+                epic_launcher_legacy,
+                current = current,
+                legacy = legacy
+            ),
+        }
     }
 }
 
@@ -138,6 +318,9 @@ pub struct ModuleSnapshot {
     pub status: ModuleStatus,
     /// Список доступных обновлений внутри модуля.
     pub updates: Vec<PackageUpdate>,
+    /// Эти записи никогда не становятся заданиями, даже при выборе всех пакетов.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub notices: Vec<ModuleNotice>,
 }
 
 impl ModuleSnapshot {
@@ -152,6 +335,53 @@ impl ModuleSnapshot {
             supports_package_selection: true,
             status: ModuleStatus::NotFound,
             updates: Vec::new(),
+            notices: Vec::new(),
+        }
+    }
+
+    /// Можно ли включить модуль в план автоматической установки.
+    pub fn can_update(&self) -> bool {
+        self.installed
+            && self.status.has_updates()
+            && !self.updates.is_empty()
+            && self.name != "windows-update"
+    }
+
+    /// Возвращает название модуля для интерфейса и поиска.
+    pub fn display_name(&self) -> &str {
+        crate::updaters::native_title(&self.name).unwrap_or(&self.name)
+    }
+
+    /// У приложений отдельная подпись в GUI при общих с инструментами фильтрах CLI.
+    pub fn category_label(&self) -> &'static str {
+        if crate::updaters::native_title(&self.name).is_some() {
+            crate::tr!(
+                crate::localization::current_language(),
+                model,
+                kind_application
+            )
+        } else {
+            self.kind.label()
+        }
+    }
+
+    /// Общий путь показываем один раз. У разных экземпляров пути указаны построчно.
+    pub fn checked_executable(&self) -> Option<&str> {
+        let path = self.updates.first()?.checked_path()?;
+        self.updates
+            .iter()
+            .all(|u| u.checked_path() == Some(path))
+            .then_some(path)
+    }
+
+    /// Количество пакетов в плане с учётом полных системных транзакций.
+    pub fn selected_packages(&self) -> usize {
+        if !self.can_update() || !self.selected {
+            0
+        } else if self.supports_package_selection {
+            self.updates.iter().filter(|update| update.selected).count()
+        } else {
+            self.updates.len()
         }
     }
 
@@ -159,6 +389,14 @@ impl ModuleSnapshot {
     /// Центра обновления Windows.
     pub fn status_label(&self) -> String {
         let language = crate::localization::current_language();
+        if self.name == "docker-desktop"
+            && matches!(self.status, ModuleStatus::ManagedExternally(_))
+        {
+            return crate::tr!(language, updater, native_docker_stopped).to_owned();
+        }
+        if self.name == "pip" && matches!(self.status, ModuleStatus::NotFound) {
+            return crate::tr!(language, updater, python_missing).to_owned();
+        }
         if self.name == "windows-update"
             && let ModuleStatus::UpdatesAvailable(count) = self.status
         {
@@ -181,15 +419,21 @@ impl ModuleSnapshot {
             ];
         }
 
+        let separate_paths = self.checked_executable().is_none();
         self.updates
             .iter()
             .map(|update| {
-                format!(
+                let mut line = format!(
                     "{}: {} -> {}",
                     update.display_name(),
                     update.current_version,
                     update.available_version
-                )
+                );
+                if separate_paths && let Some(path) = update.checked_path() {
+                    line.push('\n');
+                    line.push_str(path);
+                }
+                line
             })
             .collect()
     }

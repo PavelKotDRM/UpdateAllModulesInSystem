@@ -1,145 +1,340 @@
-//! Отрисовка карточек модулей и их текущего прогресса.
-//!
-//! Здесь сосредоточены визуальные состояния выбора пакетов, статуса проверки
-//! и фаз обновления; изменение выбора сообщается контроллеру через флаг.
+//! Карточка модуля и выбор конкретных пакетов.
 
-use super::{GuiApp, ModuleSelectionState, module_selection_state};
-use crate::app::{ModuleUpdateProgress, UpdatePhase};
-use crate::model::ModuleSnapshot;
-use eframe::egui;
+use super::style::{Icon, badge, card, palette, selection, semibold};
+use super::{GuiApp, GuiTab, ModuleSelectionState, module_selection_state};
+use crate::app::UpdatePhase;
+use crate::localization::catalog;
+use crate::model::{ModuleKind, ModuleNotice, ModuleSnapshot, ModuleStatus};
+use egui::{Align, Button, Label, Layout, RichText, Ui, Vec2, vec2};
 
 impl GuiApp {
-    pub(super) fn render_module_card(
-        ui: &mut egui::Ui,
-        module: &mut ModuleSnapshot,
-        progress: Option<&ModuleUpdateProgress>,
-        selection_changed: &mut bool,
-    ) {
-        let module_id = module.name.clone();
-        ui.push_id(module_id, |ui| {
-            ui.group(|ui| {
-                ui.set_min_width(320.0);
-                ui.horizontal_wrapped(|ui| {
-                    let response = if module.updates.is_empty()
-                        || !module.supports_package_selection
-                    {
-                        ui.checkbox(&mut module.selected, "")
-                    } else {
-                        let selected_count = module
-                            .updates
-                            .iter()
-                            .filter(|update| update.selected)
-                            .count();
-                        let state = module_selection_state(selected_count, module.updates.len());
-                        let mut select_all = state == ModuleSelectionState::All;
-                        let response = ui.add(
-                            egui::Checkbox::new(&mut select_all, "")
-                                .indeterminate(state == ModuleSelectionState::Partial),
-                        );
+    pub(super) fn render_modules(&mut self, ui: &mut Ui, indexes: &[usize]) {
+        let mut changed = Vec::new();
+        for &index in indexes {
+            let id = self.modules[index].name.clone();
+            ui.push_id(id, |ui| {
+                if self.module_card(ui, index) {
+                    changed.push(index);
+                }
+            });
+        }
+        if !changed.is_empty() {
+            self.remember_selection(&changed);
+            self.persist_state();
+        }
+    }
 
-                        if response.changed() {
-                            module.selected = select_all;
-                            for update in &mut module.updates {
-                                update.selected = select_all;
-                            }
-                        }
-
-                        response
-                    };
+    fn module_card(&mut self, ui: &mut Ui, index: usize) -> bool {
+        let t = &catalog(self.language).gui;
+        let p = palette(ui);
+        let editable = !self.busy();
+        let module = &mut self.modules[index];
+        let progress = self.module_progress.get(&module.name);
+        let (icon, color) = match module.kind {
+            ModuleKind::System => (Icon::Package, p.accent),
+            ModuleKind::Tool if module.name == crate::updaters::EPIC_NAME => {
+                (Icon::Gamepad, p.purple)
+            }
+            ModuleKind::Tool if crate::updaters::native_title(&module.name).is_some() => {
+                (Icon::Application, p.accent)
+            }
+            ModuleKind::Tool => (Icon::Code, p.purple),
+            ModuleKind::Python => (Icon::Code, p.green),
+        };
+        let expanded = self.view.expanded.contains(&module.name);
+        let mut changed = false;
+        card(ui).show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            let wide = ui.available_width() >= 625.0;
+            ui.horizontal(|ui| {
+                if module.can_update() {
+                    let state =
+                        module_selection_state(module.selected_packages(), module.updates.len());
+                    let mut all = state == ModuleSelectionState::All;
+                    let response = selection(
+                        ui,
+                        &mut all,
+                        None,
+                        state == ModuleSelectionState::Partial,
+                        editable,
+                    )
+                    .on_hover_text(&module.name);
                     if response.changed() {
-                        if !module.supports_package_selection {
-                            for update in &mut module.updates {
-                                update.selected = module.selected;
-                            }
-                        }
-                        *selection_changed = true;
+                        Self::set_module_selected(module, all);
+                        changed = true;
                     }
-                    ui.heading(format!("{} ({})", module.name, module.kind.label()));
-                });
-
-                ui.label(module.status_label());
-
-                if let Some(progress) = progress {
-                    ui.colored_label(
-                        phase_color(progress.phase),
-                        crate::tr!(
-                            crate::localization::current_language(),
-                            gui,
-                            status_update_prefix,
-                            status = progress.phase.label()
-                        ),
-                    );
-                    if let Some(detail) = &progress.detail {
-                        let detail = detail
-                            .strip_prefix("[stdout] ")
-                            .or_else(|| detail.strip_prefix("[stderr] "))
-                            .unwrap_or(detail);
-                        let mut visible = detail.chars().take(140).collect::<String>();
-                        if detail.chars().count() > 140 {
-                            visible.push_str("...");
-                        }
-                        ui.small(visible);
-                    }
+                } else {
+                    ui.allocate_space(Vec2::splat(ui.spacing().interact_size.y));
                 }
 
-                if !module.updates.is_empty() && module.supports_package_selection {
-                    let detail_lines = module.detail_lines();
-                    let selected_updates_count = module
-                        .updates
-                        .iter()
-                        .filter(|update| update.selected)
-                        .count();
-                    ui.small(crate::tr!(
-                        crate::localization::current_language(),
-                        gui,
-                        selected_packages_count,
-                        selected = selected_updates_count,
-                        total = module.updates.len()
-                    ));
+                if wide {
+                    let (rect, _) = ui.allocate_exact_size(Vec2::splat(36.0), egui::Sense::hover());
+                    ui.painter()
+                        .rect_filled(rect, 9, p.surface.lerp_to_gamma(color, 0.1));
+                    icon.paint(ui, rect.shrink(8.0), color);
+                }
 
-                    egui::CollapsingHeader::new(crate::tr!(
-                        crate::localization::current_language(),
-                        gui,
-                        update_details,
-                        count = module.updates.len()
-                    ))
-                    .default_open(false)
-                    .show(ui, |ui| {
-                        let mut update_selection_changed = false;
-                        for (update, detail_line) in module.updates.iter_mut().zip(detail_lines) {
-                            ui.horizontal_wrapped(|ui| {
-                                let response = ui.checkbox(&mut update.selected, "");
-                                if response.changed() {
-                                    update_selection_changed = true;
-                                }
-                                ui.label(detail_line);
-                            });
+                let width = (ui.available_width() - if wide { 344. } else { 190. }).max(92.);
+                ui.allocate_ui_with_layout(vec2(width, 40.), Layout::top_down(Align::Min), |ui| {
+                    ui.set_width(width);
+                    ui.spacing_mut().item_spacing.y = 2.;
+                    ui.add(
+                        Label::new(
+                            RichText::new(module.display_name())
+                                .size(16.)
+                                .family(semibold())
+                                .color(p.ink),
+                        )
+                        .truncate(),
+                    )
+                    .on_hover_text(&module.name);
+                    ui.label(
+                        RichText::new(module.category_label())
+                            .small()
+                            .color(p.muted),
+                    );
+                });
+
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    if !module.updates.is_empty() {
+                        let count = module.updates.len();
+                        let label = if wide || !module.can_update() {
+                            crate::tr!(self.language, gui, update_details, count = count)
+                        } else {
+                            format!("{} / {count}", module.selected_packages())
+                        };
+                        let arrow = if expanded { "−" } else { "+" };
+                        if ui
+                            .add(Button::new(
+                                RichText::new(format!("{label}   {arrow}")).color(p.accent),
+                            ))
+                            .clicked()
+                        {
+                            if expanded {
+                                self.view.expanded.remove(&module.name);
+                            } else {
+                                self.view.expanded.insert(module.name.clone());
+                            }
                         }
+                    }
 
-                        if update_selection_changed {
-                            module.selected = module.updates.iter().any(|update| update.selected);
-                            *selection_changed = true;
+                    if let Some(progress) = progress {
+                        let color = match progress.phase {
+                            UpdatePhase::Running => p.accent,
+                            UpdatePhase::Queued | UpdatePhase::Cancelled => p.amber,
+                            UpdatePhase::Completed => p.green,
+                            UpdatePhase::Failed => p.red,
+                        };
+                        badge(ui, progress.phase.label(), color);
+                    } else {
+                        match &module.status {
+                            ModuleStatus::NotFound => badge(
+                                ui,
+                                crate::tr!(self.language, model, status_not_found),
+                                p.muted,
+                            ),
+                            ModuleStatus::Error(_) => badge(ui, UpdatePhase::Failed.label(), p.red),
+                            ModuleStatus::UpToDate => badge(ui, &module.status_label(), p.green),
+                            ModuleStatus::ManualCheck => badge(ui, &module.status_label(), p.amber),
+                            ModuleStatus::ManagedExternally(_) => {
+                                badge(ui, t.stat_managed, p.purple)
+                            }
+                            ModuleStatus::UpdatesAvailable(_) if !module.can_update() => {
+                                badge(ui, t.manual, p.amber)
+                            }
+                            ModuleStatus::UpdatesAvailable(_) if wide => {
+                                let label = crate::tr!(
+                                    self.language,
+                                    gui,
+                                    selected_packages_count,
+                                    selected = module.selected_packages(),
+                                    total = module.updates.len()
+                                );
+                                ui.label(RichText::new(label).small().color(p.muted));
+                            }
+                            _ => {}
+                        }
+                    }
+                });
+            });
+
+            let issue = matches!(module.status, ModuleStatus::Error(_))
+                || progress.is_some_and(|p| p.phase == UpdatePhase::Failed);
+            match &module.status {
+                ModuleStatus::Error(message) => {
+                    ui.colored_label(p.red, detail(message));
+                    if module.name == crate::updaters::EPIC_NAME {
+                        ui.hyperlink_to(t.epic_guide, t.epic_guide_url);
+                    }
+                }
+                ModuleStatus::ManagedExternally(_) => {
+                    ui.colored_label(p.muted, module.status_label());
+                }
+                ModuleStatus::NotFound if module.name == "pip" => {
+                    ui.colored_label(p.muted, module.status_label());
+                }
+                ModuleStatus::UpdatesAvailable(_) if !module.can_update() => {
+                    ui.colored_label(p.amber, module.status_label());
+                }
+                _ => {}
+            }
+            for notice in &module.notices {
+                let highlight = match notice {
+                    ModuleNotice::EpicLauncherNative {
+                        available: None, ..
+                    }
+                    | ModuleNotice::NativeApplication {
+                        available: None, ..
+                    } => p.green,
+                    ModuleNotice::EpicLauncherNative { running: false, .. }
+                    | ModuleNotice::WingetDelegated { .. } => p.accent,
+                    ModuleNotice::NativeApplication { .. }
+                        if notice.installation_hint().is_none() =>
+                    {
+                        p.accent
+                    }
+                    _ => p.amber,
+                };
+                egui::Frame::new()
+                    .fill(p.surface.lerp_to_gamma(highlight, 0.08))
+                    .corner_radius(8)
+                    .inner_margin(
+                        if matches!(notice, ModuleNotice::NativeApplication { .. }) {
+                            9
+                        } else {
+                            12
+                        },
+                    )
+                    .show(ui, |ui| {
+                        ui.set_width(ui.available_width());
+                        if let ModuleNotice::NativeApplication {
+                            product,
+                            winget_id,
+                            current,
+                            available,
+                            ..
+                        } = notice
+                        {
+                            ui.spacing_mut().item_spacing.y = 4.0;
+                            ui.spacing_mut().interact_size.y = 19.0;
+                            ui.horizontal_wrapped(|ui| {
+                                if product != module.display_name() {
+                                    ui.label(RichText::new(product).family(semibold()));
+                                }
+                                ui.label(RichText::new(current).monospace().color(p.ink));
+                                if let Some(target) = available {
+                                    ui.colored_label(p.muted, "→");
+                                    ui.label(
+                                        RichText::new(target).monospace().strong().color(p.green),
+                                    );
+                                }
+                                ui.colored_label(p.muted, "·");
+                                let source = if matches!(
+                                    module.name.as_str(),
+                                    "docker-desktop" | "visual-studio" | "wsl"
+                                ) {
+                                    t.app_command
+                                } else {
+                                    t.publisher_channel
+                                };
+                                ui.label(RichText::new(source).color(p.muted))
+                                    .on_hover_text(winget_id);
+                            });
+                            if let Some(hint) = notice.installation_hint() {
+                                ui.label(RichText::new(hint).color(p.ink));
+                            }
+                        } else {
+                            ui.label(RichText::new(notice.label()).color(p.ink));
+                        }
+                        if matches!(notice, ModuleNotice::EpicLauncherLegacy { .. }) {
+                            ui.hyperlink_to(t.epic_guide, t.epic_guide_url);
                         }
                     });
-                } else if !module.updates.is_empty() {
-                    ui.small(crate::tr!(
-                        crate::localization::current_language(),
+            }
+            if let Some(progress) = progress
+                && let Some(message) = &progress.detail
+            {
+                ui.label(RichText::new(detail(message)).small().color(if issue {
+                    p.red
+                } else {
+                    p.muted
+                }));
+            }
+            if issue && self.logs.contains_key(&module.name) && ui.link(t.open_logs).clicked() {
+                self.view.log_query = module.name.clone();
+                self.view.tab = GuiTab::Logs;
+            }
+
+            if !module.updates.is_empty() && !module.supports_package_selection {
+                ui.colored_label(
+                    p.amber,
+                    crate::tr!(
+                        self.language,
                         gui,
                         full_system_update_notice,
                         count = module.updates.len()
-                    ));
-                }
-            });
+                    ),
+                );
+            }
+            if expanded && !module.updates.is_empty() {
+                ui.separator();
+                changed |= package_list(ui, module, editable);
+            }
         });
+        changed
     }
 }
 
-fn phase_color(phase: UpdatePhase) -> egui::Color32 {
-    match phase {
-        UpdatePhase::Queued => egui::Color32::from_rgb(210, 170, 40),
-        UpdatePhase::Running => egui::Color32::from_rgb(70, 140, 240),
-        UpdatePhase::Completed => egui::Color32::from_rgb(40, 160, 80),
-        UpdatePhase::Failed => egui::Color32::from_rgb(200, 70, 70),
-        UpdatePhase::Cancelled => egui::Color32::from_rgb(190, 150, 50),
+fn package_list(ui: &mut Ui, module: &mut ModuleSnapshot, editable: bool) -> bool {
+    let p = palette(ui);
+    let prefix = format!("{}:", module.name);
+    let selectable = module.can_update() && module.supports_package_selection;
+    let mut changed = false;
+    for update in &mut module.updates {
+        let name = update.display_name();
+        let name = name.strip_prefix(&prefix).unwrap_or(&name);
+        ui.horizontal_wrapped(|ui| {
+            if selectable {
+                changed |=
+                    selection(ui, &mut update.selected, Some(name), false, editable).changed();
+            } else {
+                ui.label(name);
+            }
+            if module.name != "windows-update" {
+                ui.label(
+                    RichText::new(&update.current_version)
+                        .monospace()
+                        .color(p.muted),
+                );
+                let (rect, _) = ui.allocate_exact_size(vec2(14., 12.), egui::Sense::hover());
+                ui.painter().arrow(
+                    rect.left_center(),
+                    vec2(14., 0.),
+                    egui::Stroke::new(1.3, p.muted),
+                );
+                ui.label(
+                    RichText::new(&update.available_version)
+                        .monospace()
+                        .color(p.green),
+                );
+            }
+        });
     }
+    if changed {
+        module.selected = module.updates.iter().any(|update| update.selected);
+    }
+    changed
+}
+
+fn detail(message: &str) -> String {
+    let message = message
+        .strip_prefix("[stdout] ")
+        .or_else(|| message.strip_prefix("[stderr] "))
+        .unwrap_or(message);
+    let mut chars = message.chars();
+    let mut short: String = chars.by_ref().take(240).collect();
+    if chars.next().is_some() {
+        short.push('…');
+    }
+    short
 }
